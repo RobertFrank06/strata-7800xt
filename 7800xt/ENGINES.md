@@ -37,3 +37,17 @@ Tokens kept per step, from [Tencent's table](https://huggingface.co/tencent/Qwen
 | DSpine2 | 4.02 | 4.73 | 4.82 | needs a new port |
 
 Infernix measured DSpine2's drafting at 1.22 ms against 0.45 ms. With experts in RAM, as here, it was 6-14% slower on short prompts and 7-14% faster on long ones.
+
+## Ideas from the NVIDIA engines
+
+Read from their documents, not run. The percentages are theirs unless marked as ours.
+
+| Idea | From | On the RX 7800 XT |
+| --- | --- | --- |
+| Swap experts more often | Strata's NVIDIA defaults | In use: 4.5% less step time (ours) |
+| Pick the expert to drop by use count divided by age, with counts halved over time (LFRU) | Infernix | Doable. About 10% fewer misses than LRU in their replay; our tier uses another rule already |
+| DMTP drafter | PolyStrata, Basalt | Doable, next candidate |
+| Check several draft branches at once | Infernix, nefon | Doable; Infernix saw no gain with this kind of drafter |
+| Load the next layer's experts early | Infernix | Skip: 15 to 30% slower for them in the better of two versions |
+| 4-bit NVFP4 maths | Basalt | No, needs NVIDIA hardware |
+| 3-bit STQ file with every expert in VRAM | Basalt | Fits 16 GB, but quality loss is higher (KLD 0.112 against 0.072 for their 4-bit pack) |

@@ -67,7 +67,7 @@ for arm in sys.argv[1:]:
             m=re.search(r'timing: (\d+) windows, avg T ([\d.]+), ([\d.]+) tokens.*verify ([\d.]+) \(GPU-reach wait ([\d.]+).*CPU ([\d.]+)\].*draft ([\d.]+)',l)
             if m: k=int(m[1]);w+=k;TT+=k*float(m[2]);K+=k*float(m[3]);v+=k*float(m[4]);g+=k*float(m[5]);cp+=k*float(m[6]);d+=k*float(m[7])
         (D/f'{name}.result.json').write_text(json.dumps(out))
-        print(o+f' | all {1000*N/M:5.1f} | T {TT/w:.2f} kept {K/w:.2f} verify {v/w:.1f} (cpu {cp/w:.1f}) draft {d/w:.1f} | adj {v/w-2.0*(TT/w-4.8)-(cp/w-4.0):.2f}',flush=True)
+        print(o+f' | all {1000*N/M:5.1f} | T {TT/w:.2f} kept {K/w:.2f} verify {v/w:.1f} (cpu {cp/w:.1f}) draft {d/w:.1f} | adj {v/w-2.0*(TT/w-4.8)-(cp/w-4.0):.2f} step {v/w-2.0*(TT/w-4.8):.2f}',flush=True)
     finally:
         pr.terminate()
         try: pr.wait(60)

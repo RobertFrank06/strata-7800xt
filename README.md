@@ -10,10 +10,10 @@ RX 7800 XT, i5-14600KF, 64 GB RAM, Linux, ROCm 10.2. Same model file, 8-bit KV, 
 
 | Test | Strata 0.2.33 (MTP) | strata-7800xt | Gain |
 | --- | --- | --- | --- |
-| Coding agent (edits, file writes, debugging, summary) | 141 (147, 134) | **192** (182 to 196, 6 runs) | +37% |
-| Mixed (code, edits, maths, thinking, chat) | 122 (122, 122) | **163** (163, 163) | +34% |
+| Coding agent (edits, file writes, debugging, summary) | 141 (147, 134) | **196** (185 to 204, 5 runs) | +39% |
+| Mixed (code, edits, maths, thinking, chat) | 122 (122, 122) | **167** (167, 167) | +37% |
 
-By kind of text: file edits 220-236, file writes 196-214, code 183-185, thinking 200-218, chat 110-113.
+By kind of text: file edits 231-251, file writes 186-215, code 196-199, thinking 204-205, chat 112-113.
 Answer check: 96 of 96 questions and 3 of 3 long-prompt lookups right with both engines. It is a small test, not a full benchmark.
 
 ## What is different
@@ -22,6 +22,7 @@ Answer check: 96 of 96 questions and 3 of 3 long-prompt lookups right with both 
 - **Defaults for gfx1101 on Linux** (`engine/include/strata/core/gfx11_extra.hpp`): `STRATA_RDNA_Q80_WMMA=0`, `STRATA_GR_DOWN_RPW=1`, `STRATA_SH_STREAM=1`. A value you set yourself wins.
 - **Faster 8-token kernels** in `rdna_mmvq.cu`, from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) `9c0811ee` (MIT).
 - **`STRATA_XTX_Q4=1`** (set in the run config) turns on Strata's Qwen4 paths for the RX 7900 XTX; here they also accept the RX 7800 XT. About 4% on agent work.
+- **`STRATA_ADAPT_MID=1`** (set in the run config) swaps experts in and out of VRAM more often. Strata has it on for NVIDIA and off for AMD, where it lost on a 7900 XT with another model. Here it takes 4.5% off the step time (18.5 against 19.35 ms at equal draft length, 5 runs each).
 - **`draft_args`** in the run config sets the drafter's options directly. The stock server drops DFlash2 for Qwen4 on this card.
 - **Fix** for negative q4_0 scales in the matrix-core prompt attention (`qsa_prompt_attn.cu`), and a hipBLASLt tuning table for gfx1101.
 - Exact 7 and 8 token kernels in `native_bf16.cu` and one shared norm read in `fused_gr.cu`. Neither gave a measurable gain.

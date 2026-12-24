@@ -64,7 +64,8 @@
     "STRATA_HIP_FAST_DEC": "1",
     "STRATA_ATTN_LANECELL": "0",
     "STRATA_PREFILL_ROUTED_STREAM": "1",
-    "STRATA_XTX_Q4": "1"
+    "STRATA_XTX_Q4": "1",
+    "STRATA_ADAPT_MID": "1"
   },
   "host": "@HOST@",
   "draft_args": [
