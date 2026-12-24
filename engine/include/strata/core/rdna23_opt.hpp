@@ -91,6 +91,11 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Xt;
     }
 
+    // strata-7800xt: Navi 32 RX 7800 XT (gfx1101, 60 CUs = 30 WGPs, 16 GB) takes the RX 7900 GRE's RDNA3 path.
+    if (arch_eq(p.gcnArchName, "gfx1101") && (p.multiProcessorCount == 30 || p.multiProcessorCount == 60) &&
+        p.totalGlobalMem >= (14ull << 30) && p.totalGlobalMem <= (18ull << 30) && p.name != nullptr &&
+        std::strstr(p.name, "7800 XT") != nullptr) return Rdna23Card::Rx7900Gre;
+
     // #10593: Navi 31 XL RX 7900 GRE (gfx1100, 80 CUs / mp=40 on ROCm, 16 GB, PCI 0x744C).
     if (arch_eq(p.gcnArchName, "gfx1100") &&
         (p.multiProcessorCount == 40 || p.multiProcessorCount == 80) &&

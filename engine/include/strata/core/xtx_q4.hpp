@@ -36,6 +36,9 @@ inline bool xtx_q4_props_match(const cudaDeviceProp& p) {
     // Linux ROCm reports 96 CUs; a runtime that counts WGPs reports 48.
     const bool cus = p.multiProcessorCount == 96 || p.multiProcessorCount == 48;
     const unsigned long long mem = (unsigned long long) p.totalGlobalMem;
+    // strata-7800xt: the RX 7800 XT (gfx1101, 60 CUs = 30 WGPs, 16 GiB) takes the same opt-in paths
+    if (std::strncmp(arch, "gfx1101", 7) == 0 && (arch[7] == '\0' || arch[7] == ':') && (p.multiProcessorCount == 60 || p.multiProcessorCount == 30) &&
+        p.warpSize == 32 && p.integrated == 0 && mem >= (14ull << 30) && mem <= (18ull << 30)) return true;
     return gfx1100 && cus && p.warpSize == 32 && p.integrated == 0 && mem >= (22ull << 30) && mem <= (26ull << 30);
 }
 #endif

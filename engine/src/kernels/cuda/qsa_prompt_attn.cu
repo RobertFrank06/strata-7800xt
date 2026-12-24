@@ -6656,7 +6656,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
                     }
                 }
             } else {
-                float vmax = fmaxf(S.vs[warp][0][lane], S.vs[warp][1][lane]);
+                // q4_0 scales are signed (ggml: d = value of largest |x| / -8): normalise by the largest |d|, or
+                // p * d * vup overflows FP16 when the largest-magnitude scale is negative (inf / NaN attention)
+                float vmax = fmaxf(fabsf(S.vs[warp][0][lane]), fabsf(S.vs[warp][1][lane]));
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
                 const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
@@ -7360,7 +7362,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             pools.k_q4 == nullptr && pools.v_q4 == nullptr)
             return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
         int dev = 0;
-        if (hipGetDevice(&dev) == hipSuccess && hip_wmma_arch(dev) == 1 && pa_halo_mode(dev) == 2 && !qsa_pools_fp8(pools)) {
+        // STRATA_PA_Q4KV_WMMA=1: any gfx11 matrix-core card uses the q4_0 / k8v4 / fp16 KV WMMA prompt attention below
+        // (plain gfx11 WMMA; only Strix Halo's STRATA_HALO_Q4 fast form turned it on before)
+        static const bool q4kv_wmma = [] { const char* e = std::getenv("STRATA_PA_Q4KV_WMMA"); return e != nullptr && e[0] == '1'; }();
+        if (hipGetDevice(&dev) == hipSuccess && hip_wmma_arch(dev) == 1 && (pa_halo_mode(dev) == 2 || q4kv_wmma) && !qsa_pools_fp8(pools)) {
             if (pools.k_q4 != nullptr && pools.v_q4 != nullptr)
                 return launch_wmma_halo_kv<2>(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
             if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.v_q4 != nullptr)

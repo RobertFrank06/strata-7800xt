@@ -637,15 +637,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
   if(STRATA_ENABLE_HIP)
-    set(_strata_gfx1201_tuning "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/hip/gfx1201-hipblaslt-100200.txt")
-    if(EXISTS "${_strata_gfx1201_tuning}")
-      add_custom_command(TARGET strata POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:strata>/tuning"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-          "${_strata_gfx1201_tuning}"
-          "$<TARGET_FILE_DIR:strata>/tuning/gfx1201-hipblaslt-100200.txt"
-        COMMENT "Staging gfx1201 hipBLASLt tuning table beside strata")
-    endif()
+    # gfx1101 (RX 7800 XT, ROCm 10.2's hipBLASLt 1.5.0) is strata-7800xt's own table
+    foreach(_strata_tuning gfx1201-hipblaslt-100200 gfx1101-hipblaslt-100500)
+      set(_strata_tuning_file "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/hip/${_strata_tuning}.txt")
+      if(EXISTS "${_strata_tuning_file}")
+        add_custom_command(TARGET strata POST_BUILD
+          COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:strata>/tuning"
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_strata_tuning_file}" "$<TARGET_FILE_DIR:strata>/tuning/${_strata_tuning}.txt"
+          COMMENT "Staging the ${_strata_tuning} tuning table beside strata")
+      endif()
+    endforeach()
   endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked

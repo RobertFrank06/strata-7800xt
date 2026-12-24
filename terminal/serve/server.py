@@ -4712,6 +4712,24 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
+def fixed_draft_args(cfg: dict, args: list[str], announce: bool = True) -> list[str]:
+    """strata-7800xt: "draft_args" in a Qwen4 config names the drafter's engine options outright. They replace every drafting option chosen above, because the
+    drafting table has no DFlash2 row for Qwen4 on this card and would leave them out. Without the key nothing changes."""
+    fixed = cfg.get("draft_args")
+    if not isinstance(fixed, list) or not fixed:
+        return args
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in ("--spec", "--spec-min-p", "--suffix-draft", "--mtp", "--mtp-draft-vocab") or args[i].startswith("--draft"):
+            i += 2
+        else:
+            out.append(args[i])
+            i += 1
+    if announce:
+        print("[strata] drafting: the config's own draft_args are used", flush=True)
+    return out + [str(a) for a in fixed]
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
@@ -4737,7 +4755,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                    else (f"qwen4_mtp_spec={cfg.get('qwen4_mtp_spec')}" if cfg.get("qwen4_mtp_spec") is not None else "drafting"))
             print(f"[strata] note: config args has --spec {cfg_spec}, overridden to --spec {final_spec} by {src} "
                   "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
-        return args
+        return fixed_draft_args(cfg, args, announce)
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)

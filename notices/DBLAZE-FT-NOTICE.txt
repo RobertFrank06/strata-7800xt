@@ -1,0 +1,65 @@
+DBlaze-FT-Qwen4-35B-A3B
+Copyright 2026 nxtlvltech
+
+This product is a modified version of RadixArk/Qwen4-35B-A3B-Dflash2
+(https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), a DFlash 2 draft model by RadixArk,
+licensed under the Apache License, Version 2.0. Base revision used:
+cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 (model.safetensors sha256
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d).
+RadixArk's architecture, configuration and initial weights are theirs. RadixArk has not reviewed
+or endorsed this version.
+
+WHAT WE CHANGED (Apache-2.0 section 4(b) change notice)
+- The weights. Every one of the 81 tensors was retrained; the architecture is unchanged
+  (5 layers, about 395M parameters, BF16, same tensor names and shapes).
+- config.json: the same settings as RadixArk's file; our export adds "quantization_config": null
+  and writes rope_theta as a float (10000000.0). No value that the model uses was changed.
+- How it was retrained (11-12 Dec 2026, US Eastern time):
+  - Teacher: the target model it drafts for, ThinkingCap-Qwen4-35B-A3B in B-Line's 4-bit format,
+    run in B-Line with --drafter-feat-tap 1. For every training token we recorded the five
+    target-layer features the drafter reads at serving time (tap 1 = the input that the next
+    layer's attention reads) and the target's final hidden state. The target's own output head
+    (frozen) turned that state into its full next-token distribution.
+  - Loss: total variation distance between the drafter's and the target's distributions
+    ("TV-to-teacher"), with e2e_tv chain weighting over the 7 draft positions (the exact
+    gradient of the expected accepted length, SpecForge 0.2.0 / PR #1351). 512 anchors per row,
+    2,048 tokens of context before each reply plus the reply.
+  - Four stages, each starting from the one before:
+    Q2   from RadixArk's weights, 8,928 rows, LR 8e-5, 1 card, 11 Dec 2026
+    BIG1 from Q2, 34,368 rows, LR 1.2e-4, 12 cards, 11 Dec 2026
+    BIG2 from BIG1, 65,088 rows, LR 1.2e-4, 12 cards, 11-12 Dec 2026
+    BIG3 from BIG2, 40,608 rows (13,536 thinking-off answers + 27,072 replayed BIG2 rows),
+         LR 6e-5, 12 cards, 12 Dec 2026. This file is BIG3.
+    1 epoch each, cosine schedule to 10 %, warm-up 2 %, Intel Arc Pro B70 cards.
+  - Training text: public prompts answered by Qwen4 models (see "Data" below). Loss was taken
+    only on those new answers; no answer from the datasets was ever a training target.
+- Training code: SpecForge (sgl-project, MIT licence) with our patches for Intel GPUs and the
+  e2e_tv port. Serving engine: B-Line, our modified fork of Niluthon's Xenithium (Apache-2.0).
+
+DATA (prompts only; full counts in DATA-MANIFEST.json)
+- NVIDIA, Nemotron-Agentic-v1 (https://huggingface.co/datasets/nvidia/Nemotron-Agentic-v1),
+  revision ea36074628ef1a48692015d15980d3b9525d0b46, files data/interactive_agent.jsonl and
+  data/tool_calling.jsonl (first 500 MiB). Licence: CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/), on the dataset card and on every row we used.
+- NVIDIA, Nemotron-Post-Training-Dataset-v2
+  (https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v2),
+  revision 5c89e01dd720ae0f4058445ed49c5fb68a03c76e, files data/chat-00003-of-00012.parquet,
+  data/code-00000-of-00002.parquet, data/math-00000-of-00002.parquet. Licence: CC BY 4.0 on the
+  per-sample licence field of every row we used.
+- Every one of the 76,668 rows trained on has CC BY 4.0 in its per-sample licence field. None is
+  CC BY-SA, ODC-BY, unlicensed or private.
+- Changes to the NVIDIA material: we kept each conversation up to its last user turn (system
+  text, tools and earlier turns stay as context; earlier assistant reasoning removed; the
+  dataset's final answer dropped), removed exact duplicates and prompts over 24,000 tokens, and
+  filled missing tool-call ids in tool_calling rows. We did not redistribute
+  the prompts; this repository holds model weights only.
+- Answers: ThinkingCap-Qwen4-35B-A3B by BottleCap AI (Apache-2.0) in B-Line's 4-bit format, and
+  for part of the rows stock Qwen/Qwen4-35B-A3B by Alibaba Cloud's Qwen team (Apache-2.0) in a
+  W4A16 quantization served with vLLM.
+
+OTHER CREDIT
+- Qwen4-35B-A3B: Alibaba Cloud's Qwen team (Apache-2.0).
+- ThinkingCap-Qwen4-35B-A3B: BottleCap AI (Apache-2.0).
+- Xenithium: Niluthon (Apache-2.0). B-Line is our modified fork of it.
+- DFlash 2 drafter design and base weights: RadixArk.
+None of them has reviewed or endorsed this model.
