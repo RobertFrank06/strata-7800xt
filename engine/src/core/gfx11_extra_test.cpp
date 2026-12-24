@@ -6,6 +6,7 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/kernels/rdna3_wddm_guard.hpp"
 
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -53,7 +54,11 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
-        CHECK(ex_lin.size() == 24);
+        const bool g7800 = std::strcmp(g, "gfx1101") == 0;   // strata-7800xt: three more on Linux
+        CHECK(ex_lin.size() == (g7800 ? 27u : 24u));
+        CHECK(has_kv(ex_lin, "STRATA_RDNA_Q80_WMMA", "0") == g7800);
+        CHECK(has_kv(ex_lin, "STRATA_GR_DOWN_RPW", "1") == g7800);
+        CHECK(!has_kv(ex_win, "STRATA_SH_STREAM", "1"));
         CHECK(ex_win.size() == 26);
         CHECK(wm.size() == 12);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
@@ -62,7 +67,7 @@ int main() {
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_HEAD_MIX_MULTI", "1"));
         CHECK(has_kv(ex_lin, "STRATA_SMALL_UNR", "3"));
-        CHECK(!has_kv(ex_lin, "STRATA_SH_STREAM", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_SH_STREAM", "1") == g7800);
         CHECK(!has_kv(ex_lin, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));

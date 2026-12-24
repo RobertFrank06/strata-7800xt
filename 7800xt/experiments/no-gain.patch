@@ -1,0 +1,368 @@
+--- a/engine/include/strata/core/dflash2.hpp
++++ b/engine/include/strata/core/dflash2.hpp
+@@ -143,6 +143,9 @@
+     /// One round: the new context rows (n_new >= 1: the committed window rows, taps device [n_new][n_taps * n_embd], positions pos0 ...; > kRows flushes context() then runs block-only exec_[0]),
+     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
+     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
++    /// STRATA_DF2_COUPLED=1: this request's sampling, for drafts drawn with the target's own noise (temperature <= 0: argmax drafts).
++    void set_sampling(uint64_t seed, float temperature, float top_p);
++    static bool coupled_env();
+     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+     /// Block-only 2nd-block chained draft at anchor position `s` using existing KV ring (0 KV mutation, 0 rollback).
+     bool draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+@@ -285,6 +288,9 @@
+ 
+     // device buffers
+     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
++    uint64_t cp_seed_ = 0;
++    float cp_inv_t_ = 0.0f, cp_top_p_ = 1.0f;
++    void stage_sampling();
+     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
+     int32_t* m_meta_ = nullptr;
+     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+--- a/engine/include/strata/kernels/dflash2.hpp
++++ b/engine/include/strata/kernels/dflash2.hpp
+@@ -139,7 +139,8 @@
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
++                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
++                const int32_t* couple_meta = nullptr, float couple_beta = 1.0f);   // couple_meta: the round's meta words (STRATA_DF2_COUPLED), else the argmax walk
+ 
+ /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
+ /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -46,6 +46,10 @@
+ #endif  // STRATA_RTX30_CUDA
+ 
+ namespace strata::core {
++static float couple_beta() {
++    static const float b = [] { const char* e = std::getenv("STRATA_DF2_COUPLED_BETA"); const float v = e ? (float) std::atof(e) : 1.0f; return v > 0.0f ? v : 1.0f; }();
++    return b;
++}
+ namespace {
+ 
+ #ifdef STRATA_RTX30_CUDA
+@@ -1103,7 +1107,7 @@
+                    reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+-                   reinterpret_cast<float*>(topscratch_));
++                   reinterpret_cast<float*>(topscratch_), coupled_env() ? d_meta_ : nullptr, couple_beta());
+         if (tree_mode_) {
+             cudaStream_t tcs = tree_fork ? cs2_ : cs;
+             float* d_lzt = nullptr;
+@@ -2161,6 +2165,25 @@
+     return true;
+ }
+ 
++bool Dflash2Drafter::coupled_env() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_COUPLED"); return e != nullptr && e[0] == '1'; }();
++    return on;
++}
++void Dflash2Drafter::set_sampling(uint64_t seed, float temperature, float top_p) {
++    static const float dt = [] { const char* e = std::getenv("STRATA_DF2_COUPLED_DT"); const float v = e ? (float) std::atof(e) : 1.0f; return v > 0.0f ? v : 1.0f; }();
++    static const bool wrong = std::getenv("STRATA_DF2_COUPLED_WRONG") != nullptr;   // a check: another seed than the target's, so sharing the noise must stop helping
++    cp_seed_ = wrong ? seed ^ 0x5bd1e995u : seed;
++    cp_inv_t_ = temperature > 0.0f ? 1.0f / (temperature * dt) : 0.0f;
++    cp_top_p_ = top_p > 0.0f ? top_p : 1.0f;
++}
++void Dflash2Drafter::stage_sampling() {
++    if (!coupled_env()) return;
++    h_meta_[20] = (int32_t) (uint32_t) cp_seed_;
++    h_meta_[21] = (int32_t) (uint32_t) (cp_seed_ >> 32);
++    std::memcpy(h_meta_ + 22, &cp_inv_t_, 4);
++    std::memcpy(h_meta_ + 23, &cp_top_p_, 4);
++}
++
+ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
+ }
+@@ -2177,6 +2200,7 @@
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s + i); }
+     const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s, have_ctx_) : s;
+     h_meta_[16] = anchor;
++    stage_sampling();
+     h_meta_[17] = (int32_t) kv_len;   // bound KV ring attention strictly to valid target-tap slots [0..have_ctx_-1]
+     h_meta_[18] = epoch_;
+     h_meta_[24] = anchor;
+@@ -2299,6 +2323,7 @@
+     h_meta_[16] = anchor;
+     h_meta_[18] = epoch_;
+     h_meta_[17] = (int32_t) s;
++    stage_sampling();
+     h_meta_[19] = (!wide && sparse_kv_on_) ? (long_cursor_ % long_cap_) : -1;
+     if (!wide && sparse_kv_on_) long_cursor_ += n_new;
+     h_meta_[24] = anchor;
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4,6 +4,7 @@
+ #if !defined(STRATA_HIP_GFX906)
+ #define STRATA_VERIFY_HGL 1
+ #endif
++#include <future>
+ #include "strata/core/batch_rows.hpp"
+ #include "strata/core/per_device_flag.hpp"
+ #include "strata/core/sm75_series.hpp"
+@@ -5825,6 +5826,15 @@
+ #else
+     const int64_t steps = (le_ - lb_) * G;
+ #endif
++    // STRATA_PLE_AHEAD=1: the window's PLE rows are gathered on a helper thread while the GPU runs layer 0 up to its router and this
++    // thread serves layer 0's experts, instead of after them.  The rows land in h_ple_, which the GPU reads only once *flag is up.
++    static const bool ple_ahead = env_on("STRATA_PLE_AHEAD");
++    std::string ple_ahead_err;
++    std::future<bool> ple_ahead_job;   // its destructor waits for the gather on every return
++    if (ple_ahead && do_ple && !ar_on() && !peer_autonomous_ && !pre)
++        ple_ahead_job = std::async(std::launch::async, [&] {
++            return ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, ple_ahead_err);
++        });
+     if (ar_on() && !test_stall) {
+         if (flag_raised) {
+             // up before the launch (early_ple_flag_mode)
+@@ -5970,7 +5980,9 @@
+         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
+         if (k == 0 && do_ple) {
+             const Clock::time_point tp = Clock::now();
+-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
++            if (ple_ahead_job.valid()) {
++                if (!ple_ahead_job.get()) { err = ple_ahead_err; return false; }
++            } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+             std::atomic_thread_fence(std::memory_order_seq_cst);
+             strata_store_fence();
+             ms_host += ms_since(tp);
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -2963,6 +2963,56 @@
+     pdl_trigger();
+ }
+ 
++// STRATA_DF2_COUPLED=1: the walk SAMPLES each draft with the noise the target's Gumbel-max pick will use for the row that checks it
++// (sampler.cu gumbel_exp: keyed by seed, position, token id), so the two agree more often than an argmax agrees with a sample.
++// The target's pick, and so the text, does not depend on it.  meta: [8] = the window's first position, [20..21] = seed,
++// [22] = 1 / temperature (0: plain argmax), [23] = top_p.  out_prob: how clearly the pick leads (softmax of beta * noisy score).
++__device__ __forceinline__ float df2_gumbel(uint64_t seed, uint64_t counter, uint32_t token) {
++    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
++    z += 0x9E3779B97F4A7C15ull;
++    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
++    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
++    z ^= z >> 31;
++    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
++    return (float) -log(-log(u));
++}
++__global__ void select_walk_coupled_kernel(const float* pair_sc, const int32_t* tok, int rows, const int32_t* meta, float beta,
++                                           int32_t* out_tok, float* out_prob) {
++    pdl_wait();
++    if (threadIdx.x == 0) {
++        const uint64_t seed = (uint64_t) (uint32_t) meta[20] | ((uint64_t) (uint32_t) meta[21] << 32);
++        const float inv_t = __int_as_float(meta[22]), top_p = __int_as_float(meta[23]);
++        const int64_t pos = meta[8];
++        int b = 0;
++        for (int i = 0; i < rows; ++i) {
++            const float* sc = pair_sc + b * kDf2TopK;
++            float bv = sc[0], e[kDf2TopK], z = 0.0f;
++            int bj = 0;
++            for (int j = 1; j < kDf2TopK; ++j)
++                if (sc[j] > bv) { bv = sc[j]; bj = j; }
++            for (int j = 0; j < kDf2TopK; ++j) { e[j] = __expf(sc[j] - bv); z += e[j]; }
++            if (inv_t > 0.0f) {
++                float s[kDf2TopK], sv = -INFINITY;
++                for (int j = 0; j < kDf2TopK; ++j) {
++                    float above = 0.0f;   // the target's top_p cut, before the temperature: a token stays while the better ones hold less than top_p
++                    for (int k = 0; k < kDf2TopK; ++k)
++                        if (sc[k] > sc[j]) above += e[k];
++                    s[j] = above < top_p * z ? (sc[j] - bv) * inv_t + df2_gumbel(seed, (uint64_t) (pos + i), (uint32_t) tok[i * kDf2TopK + j]) : -INFINITY;
++                    if (s[j] > sv) { sv = s[j]; bj = j; }
++                }
++                z = 0.0f;
++                for (int j = 0; j < kDf2TopK; ++j)
++                    if (s[j] > -INFINITY) z += __expf(beta * (s[j] - sv));
++            }
++            out_tok[i] = tok[i * kDf2TopK + bj];
++            out_prob[i] = 1.0f / z;
++            b = 1 + i * kDf2TopK + bj;
++        }
++    }
++    __syncwarp();
++    pdl_trigger();
++}
++
+ __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     const int r = blockIdx.y;
+@@ -3616,7 +3666,8 @@
+ }
+ 
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
++                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
++                const int32_t* couple_meta, float couple_beta) {
+     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
+     cudaStream_t st = (cudaStream_t) stream;
+     if (pair_scratch != nullptr && rows > 1) {
+@@ -3624,7 +3675,8 @@
+         if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+         else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+         check("select_pair");
+-        launch_pdl(select_walk_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
++        if (couple_meta != nullptr) launch_pdl(select_walk_coupled_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, couple_meta, couple_beta, out_tok, out_prob);
++        else launch_pdl(select_walk_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
+         check("select_walk");
+         return;
+     }
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -1742,6 +1742,118 @@
+     }
+ }
+ #endif
++// Ported from nicejunjie/Strata-rdna3 (MIT): load every weight of a Q8_0 row before the first dot product.
++// STRATA_Q4_SPLIT=0 keeps the interleaved kernel.
++#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
++#define STRATA_Q4_SPLIT_BODY 1
++constexpr int kSplitMaxNcMulti = 7;
++static bool q4_split_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_SPLIT"); return v == nullptr || v[0] != '0'; }();
++    return on;
++}
++// the per-block weight registers: F's own, except Q8_0, whose W converts the fp16 scale to f32 inside load - that
++// conversion waits for the scale load right after issuing it (s_waitcnt vmcnt after every block), which serializes the
++// row's loads again; SplitF<Q8_0> keeps the raw fp16 bits and converts them in apply (the same f32 value: bitwise)
++template<typename F> struct SplitF { using T = F; };
++struct Q80SplitF {
++    using Block = Q80Block;
++    using Base = SmallTraits<Q80Block, 8>;
++    static constexpr int DIV = Base::DIV, T = Base::T, KBY = Base::KBY, BPI = Base::BPI;
++    __device__ static int kqs(int tid) { return Base::kqs(tid); }
++    struct W { int v[2]; unsigned short dh; };
++    __device__ static W load(const Block* __restrict__ w, int iqs) {
++        W r;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) r.v[i] = load_int_b2(w->qs, iqs + i);
++        r.dh = *reinterpret_cast<const unsigned short*>(&w->d);
++        return r;
++    }
++    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
++        typename Base::W b;
++        b.v[0] = r.v[0];
++        b.v[1] = r.v[1];
++        b.d0 = __half2float(__ushort_as_half(r.dh));
++        return Base::apply(b, x, iqs);
++    }
++};
++template<> struct SplitF<SmallTraits<Q80Block, 8>> { using T = Q80SplitF; };
++#endif
++#if defined(STRATA_Q4_SPLIT_BODY)
++// [claude] q4split: native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false> (the exact multi-column layout, a
++// 4-warp block of ROWS rows) with every (row, iteration) weight load issued before the first dot product; each (column,
++// row) partial adds the same blocks in the same kbx order, the cross-warp and warp reductions are copied line for line
++template<typename F, int NCOLS, int ROWS, int BPR>
++__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
++__global__ void native_mmvq_multi_split_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
++                                               float* __restrict__ y, int n_in, int n_out) {
++    constexpr int BPI = F::BPI;
++    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
++    const int row0 = ROWS * int(blockIdx.x);
++    constexpr int blocks_per_row = BPR;   // n_in / F::DIV, checked at launch
++    constexpr int IT = (BPR + BPI - 1) / BPI;
++    static_assert(BPR % (WARPS * WARP / F::T) == 0, "multi split: whole lane rounds");
++    const int x_stride = n_in / Q8K;
++    const int kqs = F::kqs(tid);
++    using SF = typename SplitF<F>::T;   // raw fp16 scale (see SplitF)
++    typename SF::W wv[IT][ROWS];
++#pragma unroll
++    for (int it = 0; it < IT; ++it) {
++        const int kbx = tid / F::T + it * BPI;
++#pragma unroll
++        for (int i = 0; i < ROWS; ++i)
++            wv[it][i] = SF::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
++    }
++    float tmp[NCOLS][ROWS] = {};
++#pragma unroll
++    for (int it = 0; it < IT; ++it) {
++        const int kbx = tid / F::T + it * BPI;
++        {
++            const int kby = kbx * F::KBY;
++#pragma unroll
++            for (int i = 0; i < ROWS; ++i) {
++#pragma unroll
++                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += SF::apply(wv[it][i], x + std::size_t(j) * x_stride + kby, kqs);
++            }
++        }
++    }
++    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
++    if (threadIdx.y > 0) {
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j)
++#pragma unroll
++            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
++    }
++    __syncthreads();
++    if (threadIdx.y > 0) return;
++#pragma unroll
++    for (int j = 0; j < NCOLS; ++j) {
++#pragma unroll
++        for (int i = 0; i < ROWS; ++i) {
++#pragma unroll
++            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
++            tmp[j][i] = warp_sum(tmp[j][i]);
++            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
++        }
++    }
++}
++template<typename F, int NCOLS, int ROWS>
++bool multi_split_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, unsigned blocks, cudaStream_t s) {
++    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
++        return false;
++    } else {
++        if (!q4_split_on()) return false;
++        const dim3 threads(WARP, WARPS);
++        if (NCOLS > kSplitMaxNcMulti || n_in % F::DIV != 0 || n_out % ROWS != 0) return false;   // whole blocks of rows: no row check in the kernel
++        switch (n_in / F::DIV) {   // the row lengths carried (n_in 1024 / 2048 / 4096)
++            case 32: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 32><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
++            case 64: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 64><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
++            case 128: native_mmvq_multi_split_kernel<F, NCOLS, ROWS, 128><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); return true;
++            default: return false;
++        }
++    }
++}
++#endif
++
+ template<typename F, int NCOLS>
+ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+     const auto* w = static_cast<const typename F::Block*>(weights);
+@@ -1774,6 +1886,9 @@
+     }
+     constexpr int ROWS = 2;
+     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
++#if defined(STRATA_Q4_SPLIT_BODY)
++    if (multi_split_launch<F, NCOLS, ROWS>(w, x, y, n_in, n_out, blocks, s)) return;
++#endif
+     if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+ }
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -2184,6 +2184,10 @@
+         const char* sp = std::getenv("STRATA_GDN_SPLIT");
+         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+         const char* dbg = std::getenv("STRATA_DBG_GDN");
++        // STRATA_GDN_COMMIT_LAYERS=1: batched although STRATA_GDN_SPLIT=1 is set (the gfx11 defaults set it for the window's kernels,
++        // which left the commit as two launches a layer)
++        const char* bl = std::getenv("STRATA_GDN_COMMIT_LAYERS");
++        if (bl && bl[0] == '1' && !(cs && cs[0] == '0') && !(dbg && dbg[0] == '1')) return false;
+         return (sp && std::atoi(sp) == 1) || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+     }();
+     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -27816,6 +27816,7 @@
+             };
+             strata::spec::TreePlan16 srv_tree16{};
+             bool srv_have_tree = false;
++            if (req_df2) df2.set_sampling(req_sp.seed, req_sp.greedy ? 0.0f : req_sp.temperature, req_sp.top_p);
+             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
+                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);

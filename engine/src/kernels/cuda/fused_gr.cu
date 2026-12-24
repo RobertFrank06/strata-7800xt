@@ -2615,13 +2615,14 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         static_assert(Q8_KC / 4 <= THREADS, "one staging chunk a thread");
         if (t < Q8_KC / 4) {
             const int col = kc * Q8_KC + 4 * t;
-            float4 rr[T], bb[T], gn[T];
+            float4 rr[T], bb[T];
+            // one layer, one norm vector: every token's w_norm is m.a[0]'s, so it is read once
+            const float4 g = *reinterpret_cast<const float4*>(m.a[0].w_norm + col);
             float gwk[T];
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 const FusedGrArgs& a = m.a[k];
                 rr[k] = *reinterpret_cast<const float4*>(a.R + col);
-                gn[k] = *reinterpret_cast<const float4*>(a.w_norm + col);
                 gwk[k] = 0.0f;
                 if (a.apply) {
                     bb[k] = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
@@ -2636,7 +2637,6 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.x = fmaf(b.x, gwk[k], r.x); r.y = fmaf(b.y, gwk[k], r.y);
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
-                const float4 g = gn[k];
 #if STRATA_GR_FAST_SSP_LOCKED
                 ssp[k] = gr_ssp4_locked(r);   // locked FMA order: NVVM must not re-contract or re-fold ssp[k] into the chain across CUDA toolkits; this runs once per thread (Q8_KC / 4 <= THREADS), so = matches the q4 and soa128 down kernels
 #else

@@ -37,7 +37,7 @@ inline bool gfx11_wmma_defaults_disabled(bool defaults026) noexcept {
 }
 
 /// Bitwise-exact prompt and decode switches for discrete RDNA3 (gfx1100 / gfx1101 / gfx1102).
-/// Note: STRATA_SH_STREAM is intentionally omitted on discrete RDNA3 (avoiding WDDM multi-stream submission overhead on Windows).
+/// Note: STRATA_SH_STREAM is omitted except on gfx1101 under Linux, see below (avoiding WDDM multi-stream submission overhead on Windows).
 inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env(
     const char* gcn_arch, bool defaults026, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
@@ -71,6 +71,12 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
     };
+    if (!windows && std::strcmp(gcn_arch, "gfx1101") == 0) {
+        // strata-7800xt: measured on an RX 7800 XT (Linux, Qwen4-35B-A3B UD-Q4_K_XL, DFlash2 windows up to 8 tokens), docs/7800XT.md.
+        t.push_back({"STRATA_RDNA_Q80_WMMA", "0"});   // the 8-bit dense layers on the plain kernels: faster at 5 to 8 tokens
+        t.push_back({"STRATA_GR_DOWN_RPW", "1"});
+        t.push_back({"STRATA_SH_STREAM", "1"});       // the shared expert on its own stream: about -0.45 ms per step
+    }
     if (windows) {
         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.

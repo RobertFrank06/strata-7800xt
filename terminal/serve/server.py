@@ -4047,6 +4047,24 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
+def fixed_draft_args(cfg: dict, args: list[str], announce: bool = True) -> list[str]:
+    """strata-7800xt: "draft_args" in a Qwen4 config names the drafter's engine options outright. They replace every drafting option chosen above, because the
+    drafting table has no DFlash2 row for Qwen4 on this card and would leave them out. Without the key nothing changes."""
+    fixed = cfg.get("draft_args")
+    if not isinstance(fixed, list) or not fixed:
+        return args
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in ("--spec", "--spec-min-p", "--suffix-draft", "--mtp", "--mtp-draft-vocab") or args[i].startswith("--draft"):
+            i += 2
+        else:
+            out.append(args[i])
+            i += 1
+    if announce:
+        print("[strata] drafting: the config's own draft_args are used", flush=True)
+    return out + [str(a) for a in fixed]
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
@@ -4056,7 +4074,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
-        return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+        return fixed_draft_args(cfg, qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce), announce)
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
