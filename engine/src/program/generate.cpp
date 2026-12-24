@@ -10909,7 +10909,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     for (int tl : df2.tap_layers()) {
-                        if (tl < 0 || tl > (int) g.n_layers - 2) {
+                        if (tl < 0 || tl > (int) g.n_layers - (df2.is_dmtp() ? 1 : 2)) {
                             mismatch = "dflash2: tap layer " + std::to_string(tl) + " out of range for target trunk layers " + std::to_string(g.n_layers);
                             return false;
                         }
@@ -17617,7 +17617,18 @@ int main(int argc, char** argv) {
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-        if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+        // On HIP the history is pinned host memory the GPU reads in place: a blocking copy of these few bytes waits in the copy queue behind the expert swaps of
+        // --adapt-every (RX 7800 XT: 1.2 ms a window on average).  STRATA_HIST_MAPPED=0: the device buffer and its copy.
+        int32_t* h_hist = nullptr;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        if (const char* e = std::getenv("STRATA_HIST_MAPPED"); !(e != nullptr && e[0] == '0') && !multi_gpu) {
+            const strata::core::OnDevice on_h(hist_dev);
+            if (cudaHostAlloc(&h_hist, kHistSlots * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) h_hist = nullptr;
+            else if (cudaHostGetDevicePointer(&d_hist, h_hist, 0) != cudaSuccess) { cudaFreeHost(h_hist); h_hist = nullptr; d_hist = nullptr; }
+            if (h_hist == nullptr) (void) cudaGetLastError();
+        }
+#endif
+        if (const strata::core::OnDevice on_h(hist_dev); h_hist == nullptr && cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
@@ -18137,11 +18148,13 @@ int main(int argc, char** argv) {
                 serve_ubtree_ready = true;
             }
             if (!prefill_head_alias_df2_bound) df2_offer_head();
+            if (df2.is_dmtp() && use_mtp) df2.set_mtp_sources(mtp.draft_tok_dev(), mtp.draft_prob_dev(), mtp.draft_hidden_dev());
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != strata::core::primary_device() && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in the primary card's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
+            else if (df2.is_dmtp() && (!use_mtp || !o.draft_auto || n_stages > 1)) why_not = "a DMTP drafter needs --mtp and --draft auto on one card";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
@@ -33427,6 +33440,7 @@ int main(int argc, char** argv) {
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
+                if (df2.is_dmtp()) return false;   // its round starts with an MTP step on this window's rows
                 if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
                 if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
                     hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
@@ -33795,6 +33809,15 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                if (df2.is_dmtp()) {
+                    mtp.set_max_drafts(1);
+                    df2.set_mtp_step([&, a_](int n_new, int64_t pos0, int32_t* t1, std::string& e) -> bool {
+                        int32_t td[16] = {}; float tpv[16] = {}; int got = 0;
+                        if (!mtp.draft_long(n_new, outv.data(), pos0, a_, td, e, tpv, 0.0f, &got)) return false;
+                        *t1 = td[0];
+                        return true;
+                    });
+                }
                 // STRATA_PLE_BONUS_EARLY=1: the bonus token's PLE rows depend only on committed tokens, so issue
                 // them before the draft (~2.6 ms earlier); the read-ahead after the draft deduplicates the key.
                 static const bool ple_bonus_early = [] { const char* v = std::getenv("STRATA_PLE_BONUS_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
@@ -34872,8 +34895,8 @@ int main(int argc, char** argv) {
                         strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                       hist_n, hist_stage.data());
                         const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
+                        if (h_hist != nullptr) std::memcpy(h_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t));
+                        else cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t), cudaMemcpyHostToDevice);
                     }
                 }
                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
@@ -34957,8 +34980,8 @@ int main(int argc, char** argv) {
                         strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                       hist_n, hist_stage.data());
                         const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
+                        if (h_hist != nullptr) std::memcpy(h_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t));
+                        else cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t), cudaMemcpyHostToDevice);
                     }
                     // A smaller target window still belongs to the same direct slot.
                     if(!reserve_gen()){std::printf("ERR serial retry reservation\n");return 1;}
@@ -35148,7 +35171,7 @@ int main(int argc, char** argv) {
                         const float* tpk = df2_win_taps(a + 1, err);   // (a layer split gathers onto the drafter's card)
                         if (tpk == nullptr || !df2.context_async(tpk, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
-                    } else if (use_mtp && !srv_hybrid_mtp) {
+                    } else if (use_mtp && !srv_hybrid_mtp && !df2.is_dmtp()) {   // (a DMTP round's MTP step does this itself; a round without one: below)
                         if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
@@ -35239,6 +35262,12 @@ int main(int argc, char** argv) {
                     if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                }
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2 && df2.is_dmtp() && req_df2 && use_mtp && !merged && (!draft_on || eos || produced_n >= cap_now())) {   // no draft follows: the MTP's K/V takes these rows here
+                    if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    keep_pending = true;
                 }
 #endif
                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);

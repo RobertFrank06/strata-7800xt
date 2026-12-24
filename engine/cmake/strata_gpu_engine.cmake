@@ -120,7 +120,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
-      src/kernels/hip/hip_unsloth_dp4a.cu)
+      src/kernels/hip/hip_unsloth_dp4a.cu
+      src/dmtp/dmtp_poly.cu src/dmtp/dmtp_support.cu src/dmtp/draft_head_screen.cu)   # the DMTP drafter (from PolyStrata)
+    set_source_files_properties(src/dmtp/dmtp_poly.cu src/dmtp/dmtp_support.cu src/dmtp/draft_head_screen.cu
+                                PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/dmtp")
   endif()
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     if(MSVC)

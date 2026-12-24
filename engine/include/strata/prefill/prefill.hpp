@@ -466,6 +466,7 @@ private:
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
+    float* tap_mix_ = nullptr;   ///< scratch of the final mixer's tap (a DMTP drafter)
     int64_t tap_land_end_ = 0;
     int tap_land_stride_ = 0;
     float* tap_land_dev_ = nullptr;

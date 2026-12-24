@@ -18,6 +18,10 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/tap_plan.hpp"
+#include "../dmtp/dmtp_poly.hpp"
+#include "../dmtp/draft_head_screen.hpp"
+#include <filesystem>
 #include "strata/core/on_device.hpp"
 #include "strata/core/p2p_safe.hpp"
 #include "strata/core/weights.hpp"
@@ -145,6 +149,7 @@ void df2_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 
 Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
+    if (dmtp_ != nullptr) { delete dmtp_; dmtp_ = nullptr; cs_ = nullptr; return; }   // it owns everything, the stream too
     prof_report();
     prof_free();
     const OnDevice on_device(device_);
@@ -348,6 +353,26 @@ const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) cons
 
 bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
     device_ = device;
+    if (std::error_code ec; std::filesystem::is_directory(path, ec)) {
+        poly::DmtpDrafter::LoadOptions lo;
+        lo.full_window = 2047;   // the prompt hands over its last 2047 rows (Prefill::reserve_taps), so the full-attention layer sees that many
+        if (const char* e = std::getenv("STRATA_DMTP_FULL_WINDOW"); e && e[0]) lo.full_window = std::max(1, std::atoi(e));
+        lo.l4_kv_q8 = 0;
+        lo.head_screen = poly::draft_head_screen_enabled();
+        dmtp_ = new poly::DmtpDrafter();
+        if (!dmtp_->load(path, device, err, lo)) { delete dmtp_; dmtp_ = nullptr; return false; }
+        const auto& c = dmtp_->config();
+        N_ = c.hidden_size; L_ = c.num_layers; NH_ = c.num_heads; NKV_ = c.num_kv_heads; HD_ = c.head_dim; I_ = c.intermediate_size;
+        window_ = c.sliding_window; vocab_ = c.vocab_size; mask_token_ = c.mask_token_id;
+        taps_ = c.tap_layers;
+        pack_tap_ = "block-input";
+        cs_ = (cudaStream_t) dmtp_->stream();
+        landing_ = dmtp_->landing();
+        vram_ = dmtp_->vram_bytes();
+        tap_plan::final_tap() = true;   // its last tap is the final mixer's output
+        std::fprintf(stderr, "strata: DMTP drafter: %d layers, weights %s, %.0f MiB\n", L_, dmtp_->weight_format_name(), (double) vram_ / 1048576.0);
+        return true;
+    }
     const OnDevice on_device(device_);
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
@@ -874,6 +899,20 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                 vocab.swap(pruned);
             }
         }
+    }
+    if (dmtp_ != nullptr) {
+        const NativeEmbed* ne = native_embed();
+        if (ne == nullptr || ne->dev() == nullptr) { err = "dmtp: the drafter needs the native embedding table"; return false; }
+        if (mtp_tok_ == nullptr || mtp_prob_ == nullptr || mtp_hidden_ == nullptr) { err = "dmtp: the drafter needs --mtp (its first token)"; return false; }
+        const int64_t rb = (int64_t) head->row_bytes(), rows = rb > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) rb) : 0;
+        if (rows != vocab_) { err = "dmtp: the target's vocabulary has another size"; return false; }
+        if (!dmtp_->bind_device_embed(ne->dev(), (uint32_t) ne->type(), ne->n_vocab(), err) ||
+            !dmtp_->bind_head(head->weights(), (uint32_t) head->type(), rows, vocab, err)) return false;
+        dmtp_->set_draft_sources(mtp_tok_, mtp_prob_, mtp_hidden_);
+        n_dvocab_ = vocab.empty() ? rows : (int64_t) vocab.size();
+        vram_ = dmtp_->vram_bytes();
+        bound_ = true;
+        return true;
     }
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
@@ -1546,6 +1585,7 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
+    if (dmtp_ != nullptr) { ndraft_ = n; return; }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
     spec_ctx_ready_ = false;
@@ -1634,6 +1674,7 @@ void Dflash2Drafter::last_tree16(strata::spec::TreePlan16& plan) const {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (dmtp_ != nullptr) return dmtp_->prepare(err);
     if (prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -2267,7 +2308,15 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     shortlist_observe_tokens(toks, n);
 }
 
+bool Dflash2Drafter::dmtp_context(const float* taps, int64_t n, int64_t pos0, bool wait, std::string& err) {
+    if (!dmtp_->context(taps, n, pos0, err, /*l4_only=*/false, wait)) return false;
+    have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+    ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
+    return true;
+}
+
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    if (dmtp_ != nullptr) return dmtp_context(taps, n, pos0, true, err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (spec_ctx_in_flight_) {
         if (spec_ctx_ev_valid_ && taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ && pos0 >= 0 &&
@@ -2415,6 +2464,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     spec_ctx_cancel();
 #endif
     if (n < 1) { err = "dflash2: context_async rows out of range"; return false; }
+    if (dmtp_ != nullptr) return dmtp_context(taps, n, pos0, true, err);
     if (n > kRows) return context(taps, n, pos0, err);
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
     const OnDevice on_device(device_);
@@ -2442,6 +2492,38 @@ bool Dflash2Drafter::context_wait(std::string& err) {
 }
 
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    if (dmtp_ != nullptr) {
+        if (!mtp_step_) { err = "dmtp: no MTP step set"; return false; }
+        const Clock::time_point t0 = Clock::now();
+        const OnDevice on_device(device_);
+        int32_t t1 = 0, toks[poly::DmtpDrafter::kMaxDrafts] = {};
+        float pr[poly::DmtpDrafter::kMaxDrafts] = {};
+        int got = 0;
+        // the new rows' K/V queue on the drafter's stream while the MTP runs on its own
+        static const bool dmtp_times = std::getenv("STRATA_DMTP_TIMES") != nullptr;   // diagnostics: waits between the parts, so the sum is above a normal round
+        static double tt[3] = {}; static int64_t tn = 0;
+        if (!dmtp_context(taps, n_new, pos0, dmtp_times, err)) return false;
+        const Clock::time_point t_a = Clock::now();
+        if (!mtp_step_(n_new, pos0, &t1, err)) return false;
+        const Clock::time_point t_b = Clock::now();
+        if (!dmtp_->draft(pos0 + n_new, anchor, t1, toks, pr, got, err)) return false;
+        if (dmtp_times) {
+            const auto ms = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+            tt[0] += ms(t0, t_a); tt[1] += ms(t_a, t_b); tt[2] += ms(t_b, Clock::now());
+            if (++tn % 100 == 0)
+                std::fprintf(stderr, "strata dmtp times: %lld rounds: context %.2f, MTP step %.2f, block %.2f ms (graph on the GPU %.2f, head %.2f)\n", (long long) tn,
+                             tt[0] / tn, tt[1] / tn, tt[2] / tn, dmtp_->ms_gpu / tn, dmtp_->ms_head / tn);
+        }
+        for (int i = 0; i < kDrafts; ++i) {
+            const bool made = i < got && i < ndraft_;
+            drafts[i] = made ? toks[i] : 0;
+            if (probs) probs[i] = made ? pr[i] : 0.0f;
+        }
+        ms_gpu = dmtp_->ms_gpu;
+        ms_draft += ms_since(t0);
+        ++rounds;
+        return true;
+    }
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 

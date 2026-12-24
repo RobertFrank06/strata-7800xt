@@ -42,7 +42,7 @@ for arm in sys.argv[1:]:
         if s.connect_ex(('127.0.0.1',8080))==0: sys.exit('port 8080 in use: live server running, stopping')
     c=json.loads(json.dumps(base)); c['port']=PORT; c['log']=str(D/f'{name}.engine.log'); 
     for k in [k for k in e if k.startswith('--')]:   # --flag=value: replaces an engine option
-        v=e.pop(k); g=c['draft_args'] if k in c['draft_args'] else c['args']
+        v=e.pop(k); g=c['draft_args'] if k in c['draft_args'] or k.startswith(('--mtp','--draft','--spec')) else c['args']
         if k in g: g[g.index(k)+1]=v
         else: g+=[k,v]
     c['env'].update(e)

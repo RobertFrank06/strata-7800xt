@@ -1,6 +1,6 @@
 """Coding-agent speed test: file edits, writes, a debug step, a summary, with tools.
 
-    python3 speed_agent.py NAME[:ENV=V,ENV=V] ...   one engine start per NAME; needs terminal/strata-qwen4-35b-a3b-ud-q4_k_xl.json (start.sh --config-only)
+    python3 speed_agent.py NAME[:ENV=V,ENV=V] ...   one engine start per NAME; CTX=N puts N KB of code in the chat first; needs terminal/strata-qwen4-35b-a3b-ud-q4_k_xl.json (start.sh --config-only)
 """
 import json,sys,subprocess,time,urllib.request,socket,pathlib,os,re
 ENGINE=pathlib.Path(__file__).resolve().parents[2]; D=ENGINE/'7800xt/bench/out'; D.mkdir(exist_ok=True); T=ENGINE/'terminal'
@@ -35,19 +35,27 @@ S={'edit':[([U("In inventory.py, make remove() log a warning with the logging mo
    'write':[([U("Write tests/test_inventory.py with pytest tests for every method of inventory.py.")]+READ,0),([U("Write a small argparse CLI in cli.py that uses Inventory from inventory.py: add, remove, total.")]+READ,0)],
    'debug':[([U("Tests fail. Fix the bug.")]+READ+[call(2,"bash",{"command":"pytest -q"}),res(2,"FAILED tests/test_inventory.py::test_add_price - assert 10.0 == 12.0\nE  add('bolt',5,1.0); add('bolt',5,1.4) should use the average price\n1 failed, 4 passed")],1)],
    'summary':[([U("Read inventory.py and explain what it does and what could go wrong.")]+READ,0)]}
+def history(kb):   # CTX=N: N KB of this repository's Python files, read earlier in the same chat
+    m=[]; left=kb*1000; i=100
+    for f in sorted((T/'serve').glob('*.py'),key=lambda p:p.name):
+        if left<=0: break
+        t=f.read_text(errors='ignore')[:min(left,24000)]; left-=len(t); i+=1
+        m+=[U(f'Read serve/{f.name}.'),call(i,'read',{'path':f'serve/{f.name}'}),res(i,t),{'role':'assistant','content':f'I have read serve/{f.name}.'}]
+    return m
 def ask(p,th,seed,n=None):
+    p=HIST+p
     b={"model":"strata","stream":False,"max_tokens":n or LEN,"temperature":TEMP,"top_p":0.95,"top_k":20,"seed":seed,"tools":TOOLS,"messages":[{"role":"system","content":SYS}]+p}
     if not th: b.update({"reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":False}})
     r=urllib.request.Request(f'http://127.0.0.1:{PORT}/v1/chat/completions',json.dumps(b).encode(),{'Content-Type':'application/json'})
-    return json.load(urllib.request.urlopen(r,timeout=90))
+    return json.load(urllib.request.urlopen(r,timeout=400))
 for arm in sys.argv[1:]:
     name,env=(arm.split(':',1)+[''])[:2]; e=dict(x.split('=',1) for x in env.split(',') if x)
-    wrap=e.pop('WRAP','none'); TEMP=float(e.pop('TEMP','0.6')); LEN=int(e.pop('LEN','400'))
+    wrap=e.pop('WRAP','none'); TEMP=float(e.pop('TEMP','0.6')); LEN=int(e.pop('LEN','400')); HIST=history(int(e.pop('CTX','0')))
     with socket.socket() as s:
         if s.connect_ex(('127.0.0.1',8080))==0: sys.exit('port 8080 in use: live server running, stopping')
     c=json.loads(json.dumps(base)); c['port']=PORT; c['log']=str(D/f'{name}.engine.log'); 
     for k in [k for k in e if k.startswith('--')]:   # --flag=value: replaces an engine option
-        v=e.pop(k); g=c['draft_args'] if k in c['draft_args'] else c['args']
+        v=e.pop(k); g=c['draft_args'] if k in c['draft_args'] or k.startswith(('--mtp','--draft','--spec')) else c['args']
         if k in g: g[g.index(k)+1]=v
         else: g+=[k,v]
     c['env'].update(e)
@@ -72,7 +80,7 @@ for arm in sys.argv[1:]:
             m=re.search(r'timing: (\d+) windows, avg T ([\d.]+), ([\d.]+) tokens.*verify ([\d.]+) \(GPU-reach wait ([\d.]+).*CPU ([\d.]+)\].*draft ([\d.]+)',l)
             if m: k=int(m[1]);w+=k;TT+=k*float(m[2]);K+=k*float(m[3]);v+=k*float(m[4]);g+=k*float(m[5]);cp+=k*float(m[6]);d+=k*float(m[7])
         (D/f'{name}.result.json').write_text(json.dumps(out))
-        print(o+f' | all {1000*N/M:5.1f} | T {TT/w:.2f} kept {K/w:.2f} verify {v/w:.1f} (cpu {cp/w:.1f}) draft {d/w:.1f} | adj {v/w-2.0*(TT/w-4.8)-(cp/w-4.0):.2f} step {v/w-2.0*(TT/w-4.8):.2f}',flush=True)
+        print(o+f" | prompt {max(t.get('prompt_n',0)+t.get('cache_n',0) for t in ts)} | all {1000*N/M:5.1f} | T {TT/w:.2f} kept {K/w:.2f} verify {v/w:.1f} (cpu {cp/w:.1f}) draft {d/w:.1f} | adj {v/w-2.0*(TT/w-4.8)-(cp/w-4.0):.2f} step {v/w-2.0*(TT/w-4.8):.2f}",flush=True)
     finally:
         pr.terminate()
         try: pr.wait(60)

@@ -3494,6 +3494,14 @@ static int df2_q4_auto(int rows, int n_in) {
             return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1200");
         }))
         return rows <= 3072 ? 31 : 42;
+    // RX 7800 XT (gfx1101; DBlaze / DFlash2 of Qwen4-35B-A3B, ms a round with a wait after each step; every variant gives the same bits):
+    // gate+up v50 (v26 0.331 -> 0.269), down v51 (0.236 -> 0.189), q and o v21 (0.123 -> 0.095 and 0.086); fc and the 640-row matrices as below.
+    static strata::core::PerDeviceFlag<> gfx1101_dev;
+    if (gfx1101_dev.get(dev, [](int d) {
+            cudaDeviceProp p;
+            return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101");
+        }))
+        return n_in == 2048 && rows >= 8192 ? 50 : n_in == 6144 ? 51 : n_in > 4096 ? 26 : rows <= 640 ? 31 : 21;
     if (rdna34) return rows <= 640 ? 31 : 26;
     static strata::core::PerDeviceFlag<> rdna2_dev;   // discrete RDNA2: gfx1030 / gfx1031 / gfx1032
     const bool rdna2 = rdna2_dev.get(dev, [](int d) {

@@ -2162,6 +2162,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
 }
 
 void Prefill::clear_taps() {
+    if (tap_mix_ != nullptr) { cudaFree(tap_mix_); tap_mix_ = nullptr; }
     if (tap_dev_ != nullptr) {
         cudaFree(tap_dev_);
         tap_dev_ = nullptr;
@@ -5372,7 +5373,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";
             return false;
         }
-        tap_slot.assign((size_t) g.n_layers, -1);
+        tap_slot.assign((size_t) g.n_layers + 1, -1);   // [n_layers]: the final mixer's output
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
@@ -10617,6 +10618,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
+        if (tap_rows > 0 && !tap_slot.empty() && tap_slot[(size_t) g.n_layers] >= 0) {   // a DMTP drafter's last tap: the final mixer over the chunk's tapped rows
+            const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"), *hu = m.wt->find("output_hc_up.weight");
+            if (!hn || !hd || !hu) { err = "prefill: an output_hc_* weight is missing"; return false; }
+            constexpr int kW = strata::kernels::kFusedGrMaxT;
+            if (tap_mix_ == nullptr && cudaMalloc((void**) &tap_mix_, (size_t) kW * (size_t) (D + N + LR + HC + HC) * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tap_mix_ = nullptr;
+                err = "prefill: no VRAM for the final tap's scratch";
+                return false;
+            }
+            float *xn = tap_mix_, *mx = xn + kW * D, *lo = mx + kW * N, *rs = lo + kW * LR, *ij = rs + kW * HC;
+            for (int64_t r = 0; r < tap_rows; r += kW) {
+                const int w = (int) std::min<int64_t>(kW, tap_rows - r);
+                strata::kernels::FusedGrArgs fa[kW];
+                for (int t = 0; t < w; ++t) {
+                    auto& a = fa[t];
+                    a.R = m.R + (size_t) (tap_t0 + r + t) * D; a.R_out = m.R + (size_t) (tap_t0 + r + t) * D; a.apply = false;
+                    a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data; a.w_up = (const uint16_t*) hu->data;
+                    if (hd->hc_q8 != nullptr && hu->hc_q8 != nullptr) { a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8; }
+                    a.eps = EPS; a.lo = lo + t * LR; a.rs = rs + t * HC; a.inject_out = ij + t * HC; a.mixed = mx + t * N;
+                }
+                (void) strata::kernels::fused_gr_read_multi(fa, w, xn, m.cs);
+                strata::kernels::df2_tap_rows(mx, tap_dev_ + ((size_t) r * tap_local_.size() + (size_t) tap_slot[(size_t) g.n_layers]) * N,
+                                              (int64_t) tap_local_.size() * N, N, 1, w, m.cs);
+            }
+        }
         if ((tap_rows > 0 && on_taps) || (land_rows > 0 && on_landmark_taps)) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
             if (land_rows > 0 && on_landmark_taps && !on_landmark_taps(tap_land_dev_, land_rows, p0 + land_t0, tap_land_stride_, err)) return false;
@@ -12827,7 +12854,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             err = "prefill: the DFlash2 tap staging does not fit in VRAM";
             return false;
         }
-        tap_slot.assign((size_t) g.n_layers, -1);
+        tap_slot.assign((size_t) g.n_layers + 1, -1);   // [n_layers]: the final mixer's output
         for (size_t i = 0; i < tap_lm.size(); ++i) tap_slot[(size_t) tap_lm[i]] = (int) i;
     } else if (!tap_layers_.empty()) {
         err = "prefill (layer-major): the DFlash2 taps are not supported for this read";

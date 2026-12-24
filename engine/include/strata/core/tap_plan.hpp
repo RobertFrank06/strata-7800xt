@@ -57,7 +57,10 @@ inline int layer_of(int requested, Style s) { return s == Style::BlockInput ? re
 
 /// Is this target id one the model can serve?  Both styles stop one short of the last layer: an output tap there is the model head's
 /// own input (nothing follows to read it), and a block-input tap at layer n_layers - 1 needs layer n_layers, which does not exist.
-inline bool requested_ok(int requested, int n_layers) { return requested >= 0 && requested < n_layers - 1; }
+/// Exception: with final_tap() on (a DMTP drafter), a block-input tap of the last layer is the output of the final mixer (output_hc), kept
+/// as "layer" n_layers.
+inline bool& final_tap() { static bool on = false; return on; }
+inline bool requested_ok(int requested, int n_layers) { return requested >= 0 && requested < n_layers - (final_tap() ? 0 : 1); }
 
 /// How many taps the whole chain keeps: the drafter's tap count (its landing buffer is [rows][this][n_embd]).
 inline int total(const std::vector<int>& requested, int n_layers) {
@@ -72,7 +75,7 @@ inline std::vector<int> stage_layers(const std::vector<int>& requested, Style s,
     for (int r : requested) {
         if (!requested_ok(r, n_layers)) continue;
         const int l = layer_of(r, s);
-        if (l < lb || l >= le) continue;
+        if (l < lb || (l >= le && !(l == n_layers && le == n_layers))) continue;
         out.push_back(l);
     }
     return out;

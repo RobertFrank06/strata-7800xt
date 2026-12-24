@@ -5341,6 +5341,17 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
         return;
     }
 #endif
+#if defined(__HIPCC__)
+    // STRATA_TOPK_DEC (test): the kernel of a decode window, whose graph knows only the context's capacity.  2: the wide v2 kernel; 3: the register kernel (contexts to TK_T * TK_PER_MAX blocks only)
+    static const int topk_dec = [] { const char* e = std::getenv("STRATA_TOPK_DEC"); return e ? std::atoi(e) : 0; }();
+    if (topk_dec != 0 && active_blocks <= 0 && nq <= 16) {
+        if (topk_dec == 3) block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else block_topk_wide_v2_kernel<<<(unsigned) nq, W2_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (decode): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         const bool lsa_sample = dispatch_policy.lsa && nq <= TS_MAXQ && act_reach >= 32768 && topk_sample_on(dispatch_policy);

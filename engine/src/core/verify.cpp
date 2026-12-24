@@ -1558,7 +1558,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 i = j + 1;
             }
         }
-        tap_slot_.assign((size_t) g.n_layers, -1);
+        tap_slot_.assign((size_t) g.n_layers + 1, -1);   // [n_layers]: the final mixer's output (tap_plan::final_tap)
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
         const size_t nt = tap_layers_.size();
         if (nt == 0 && tap_path == nullptr) {
@@ -5767,6 +5767,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
       }   // the head's column chunks
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && (int64_t) tap_slot_.size() > g.n_layers && tap_slot_[(size_t) g.n_layers] >= 0)
+            strata::kernels::df2_tap_rows(head_mixed_, tap_dev_ + (size_t) tap_slot_[(size_t) g.n_layers] * N, (int64_t) tap_layers_.size() * N, N, 1, T, cs);
+#endif
         if (single_pass_head) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;

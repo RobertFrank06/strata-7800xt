@@ -105,6 +105,8 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    const void* dev() const { return dev_; }   ///< the table as the device reads it (VRAM, or mapped host memory)
+    int64_t n_vocab() const { return n_vocab_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
 

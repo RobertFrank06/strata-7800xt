@@ -490,6 +490,12 @@ private:
     float rr_margin_ = 0.0f;
     int rr_lo_ = 6, rr_hi_ = 9;
     float* probs_ = nullptr;
+public:
+    /// Device outputs of the last one-token draft: its token, probability and the hidden state the head read (a DMTP drafter's inputs).
+    const int32_t* draft_tok_dev() const { return out_ids_; }
+    const float* draft_prob_dev() const { return probs_; }
+    const float* draft_hidden_dev() const { return sample_; }
+private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' and row_top_prob_split's partials and counters
     uint8_t* top_scratch_ = nullptr;
     // device

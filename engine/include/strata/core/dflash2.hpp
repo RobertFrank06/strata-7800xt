@@ -34,12 +34,20 @@
 
 #include <vector>
 
+namespace strata::poly { class DmtpDrafter; }
+
 namespace strata::core {
 
 class NativeHead;
 
 class Dflash2Drafter {
 public:
+    /// A DMTP drafter (`--draft-model` names its folder: config.json + model.safetensors) behind this class's interface.  Each round first asks the target's MTP for
+    /// one token (`set_mtp_step`), then the DMTP block drafts six more from it.
+    bool is_dmtp() const { return dmtp_ != nullptr; }
+    using MtpStep = std::function<bool(int n_new, int64_t pos0, int32_t* t1, std::string& err)>;
+    void set_mtp_step(MtpStep f) { mtp_step_ = std::move(f); }
+    void set_mtp_sources(const int32_t* tok, const float* prob, const float* hidden) { mtp_tok_ = tok; mtp_prob_ = prob; mtp_hidden_ = hidden; }
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
@@ -271,6 +279,11 @@ public:
     int64_t batch_slot_rounds = 0;
 
 private:
+    poly::DmtpDrafter* dmtp_ = nullptr;
+    MtpStep mtp_step_;
+    const int32_t* mtp_tok_ = nullptr;
+    const float *mtp_prob_ = nullptr, *mtp_hidden_ = nullptr;
+    bool dmtp_context(const float* taps, int64_t n, int64_t pos0, bool wait, std::string& err);
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
