@@ -84,7 +84,7 @@ __device__ __forceinline__ int dot2(int w0, int w1, const int* q, int acc) {
     return dot4_s8(w1, q[1], acc);
 }
 
-template <int NC, int UNR = (NC == 8 ? 1 : NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>  // NC 8: nicejunjie/Strata-rdna3 9c0811ee (MIT)
+template <int NC, int UNR = (NC == 1 ? 5 : NC <= 4 ? 3 : 2)>  // gfx1101, the 248,320-row head: NC 8 with 1 took 1029 us against 809 for NC 7; NC 2 with 5 took 953 against 715 for NC 3
 __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
                                                        float* __restrict__ y, int n_in, int n_out,
                                                        const uint8_t* __restrict__ w2, float* __restrict__ y2, int n_out2) {

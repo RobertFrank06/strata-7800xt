@@ -2713,13 +2713,23 @@ using s26ts::tsum;
 using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
+#ifndef STRATA_GR_DOWN_STEP_T
+#define STRATA_GR_DOWN_STEP_T 8   // windows this wide or wider finish each step of sums before the next (gr_down_q8_fast_kernel, HIP)
+#endif
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
 template <int T, int RPW = Q8_RPW, bool PFS = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
-    __shared__ float red[WARPS][T];
+    // HIP: xs alone is 32 KiB at T = 8, and red on top leaves room for three blocks a WGP (128 KiB) instead of four.  LATE: the sums stay in
+    // registers and go through xs once the rows are done.  The same values in the same order.
+#if defined(__HIPCC__)
+    constexpr bool LATE = T * Q8_KC * 4 == 32768;
+#else
+    constexpr bool LATE = false;
+#endif
+    __shared__ float red_[LATE ? 1 : WARPS][LATE ? 1 : T];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
@@ -2807,15 +2817,17 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         }
     }
     }
-    {
-        const float v = tsum<P>(ssp, lane);
-        if (owner) red[warp][tk] = v;
+    const float ssv = tsum<P>(ssp, lane);
+    if constexpr (!LATE) {
+        if (owner) red_[warp][tk] = ssv;
     }
     __syncthreads();
-    if (rg == 0 && t < T) {
-        float s = 0.0f;
-        for (int w = 0; w < WARPS; ++w) s += red[w][t];
-        ssg[t * Q8_NKC + kc] = s;
+    if constexpr (!LATE) {
+        if (rg == 0 && t < T) {
+            float s = 0.0f;
+            for (int w = 0; w < WARPS; ++w) s += red_[w][t];
+            ssg[t * Q8_NKC + kc] = s;
+        }
     }
     if (nrows == 0) return;
 #pragma unroll
@@ -2840,11 +2852,28 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
                 acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
                 acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+#if defined(__HIPCC__)
+                // finish this sum here: the compiler otherwise puts the sums off to the end and keeps every loaded value (T x steps x 4) in registers,
+                // which spills at T = 8.  The same operations in the same order.
+                if constexpr (T >= STRATA_GR_DOWN_STEP_T) __asm__ __volatile__("" : "+v"(acc[k]));
+#endif
             }
         }
         const int prow = inj ? LR + warp : row0 + r;
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+    }
+    if constexpr (LATE) {
+        if (rg == 0) {   // never the inject block, so every warp gets here
+            __syncthreads();
+            if (owner) xs[tk][warp] = ssv;
+            __syncthreads();
+            if (t < T) {
+                float s = 0.0f;
+                for (int w = 0; w < WARPS; ++w) s += xs[t][w];
+                ssg[t * Q8_NKC + kc] = s;
+            }
+        }
     }
 }
 
@@ -5793,6 +5822,16 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
     else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#define STRATA_GR_RV_BUILD 1
+#include "fused_gr_rv.hpp"
+static bool gr_rv_on(const GrMulti& m, int T) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_GR_RV"); if (v) return std::atoi(v) != 0; hipDeviceProp_t p{}; int d = 0; return hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0; }();
+    if (!on || (m.a[0].q8_inject == nullptr && m.a[0].w_inject != nullptr)) return false;
+    for (int k = 1; k < T; ++k) if (m.a[k].apply != m.a[0].apply || m.a[k].w_norm != m.a[0].w_norm) return false;   // the kernels read token 0's
+    return true;
+}
+#endif
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
@@ -5940,6 +5979,16 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#if defined(STRATA_GR_RV_BUILD)
+    if constexpr (N == 2048 && HC == 4 && LR == 256 && T <= 8) {
+        if (gr_rv_on(m, T)) {
+            gr_down_rv_kernel<T, 16, 4><<<dim3(LR / 16 + 1, Q8_NKC), 128, 0, st>>>(m, part, ssg);
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            gr_up_rf_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
+    }
+#endif
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
 #if !defined(__HIPCC__)

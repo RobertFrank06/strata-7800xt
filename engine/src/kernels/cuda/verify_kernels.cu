@@ -23,6 +23,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "rv_bf16.hpp"
 
 #include <algorithm>
 #include <type_traits>
@@ -2411,6 +2412,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_RV_BF16_BUILD)
+    if (rvbf::launch<true>(x, n_embd, w_alpha, w_beta, gate, beta, h_v, (int) n_embd, (int) h_v, (int) n_tok, dt, ssm_a, st)) { check("gdn_ab_rv"); return; }
+#endif
     static const bool slots = [] { const char* flag = std::getenv("STRATA_AD102_GDN_COMMIT"); return flag && flag[0] == '1'; }();
     if (slots && n_tok == 8 && n_embd == 2048) {
         gdn_ab_slots_kernel<<<dim3(blocks, 4), 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, h_v);

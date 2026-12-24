@@ -14,6 +14,7 @@
 #define STRATA_NATIVE_BF16_HAS_KQP_CUDA 0
 #endif
 #include "s26_tsum.cuh"
+#include "rv_bf16.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/grid_pad.hpp"
@@ -383,6 +384,9 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
+#if defined(STRATA_RV_BF16_BUILD)
+    if (w_aux == nullptr && rvbf::launch<false>(x, ldx, w, nullptr, y, nullptr, ldy, n_in, n_out, n_tok, nullptr, nullptr, st)) return;
+#endif
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
