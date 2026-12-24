@@ -42,7 +42,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;
+constexpr int64_t kH = 2048, kFF = 512;   // Qwen4-35B-A3B
 constexpr int kMaxT = 8;
 
 struct Pair {
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
     std::atomic<int> cur_w{0};
     std::vector<double> ms;
     std::atomic<long long> pf_lines{0}, pf_cut{0};
-    constexpr int kGuChunk = 160, kDnChunk = 640;   // rows per task: gate/up 640 rows in 4, down 2560 rows in 4
+    constexpr int kGuChunk = (int) (kFF / 16), kDnChunk = (int) (kH / 16);   // rows per task
     if (pf || idle_us > 0)
         std::printf("  idle %.0f us/layer, prefetch %s, %s rows, predicted %.2f/layer (%.2f routed)\n", idle_us, pf ? "on" : "off",
                     fixed ? "static" : "claimed", (double) n_pred / ((double) windows * L), (double) n_hit / ((double) windows * L));

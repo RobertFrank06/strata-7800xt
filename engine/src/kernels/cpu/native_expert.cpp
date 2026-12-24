@@ -2,6 +2,7 @@
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/kq_vnni.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -786,6 +787,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, rdna23_cpu);
         return;
     }
+    // Q4_K / Q5_K / Q6_K on AVX-VNNI: the AVX2 dots' bits, the weights decoded once for the group (kq_vnni.hpp); STRATA_KQ_VNNI=0: off
+    if (kqv_on() && kqv_supported(f.gu_type) && f.tail_off == 0 && f.n_embd <= 4096 &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqv_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
     if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
@@ -959,6 +966,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (((!rdna23_cpu && ((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok))) || kq512_rdna_d_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
+        return;
+    }
+    if (kqv_on() && kqv_supported(f.d_type) && f.tail_off == 0 && f.n_ff <= 4096 &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kqv_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14) &&

@@ -74,3 +74,20 @@ No gain over the float version: 15-bit and 8-bit integer inputs (`sudot4`), fewe
 - Both together, normal settings, 3 runs each: agent 235.5 -> 244.6 tok/s (new runs 237 to 259, draft luck), step 15.14 -> 14.64 ms. One pair each: 29K-token chat 235.5 against 230.2 tok/s but step 16.41 -> 16.17, mixed 204.8 -> 206.3, step 15.45 -> 15.23. Quality 96/96 and 3/3 twice. The kernel log had one amdgpu line in this stretch, VM accounting for the browser's process, none for the engine.
 - No gain: `STRATA_GU_NT512=1`.
 Not tested: 512 MiB with a game or another GPU program open.
+
+## Test copy: Q4_K / Q5_K / Q6_K expert rows on AVX-VNNI (14600KF)
+
+- The RAM limit was wrong: 6 threads read 79 GB/s of cold 2 MB blobs, the expert pool pulled about 45. The maths was the limit (1.0 -> 1.77 tokens an expert: 5.9 -> 8.7 ms in the replay). Pool sizes and read-ahead could not show that.
+- `kq_vnni.cpp`: weights decoded once for a group's tokens, one vpdpbusd and one vpdpwssd per 32 weights. Same bits as the AVX2 dots (13,824 rows, plus native_arithmetic_parity). `STRATA_KQ_VNNI=0` turns it off. Cached, 2 tokens: 1.6 to 2.1 times as fast.
+- Replay without the card (`kq_window_bench`, now 2048 x 512): 8.71 -> 6.28 ms. More threads or software prefetch: no gain after that.
+- Engine, 3 runs each, normal settings: step 14.56 -> 14.24 ms, 244.5 -> 257.9 tok/s, but kept tokens differed too (4.29 against 4.53), so about 2 % is the kernels. Temperature 0, 2 runs each: step 13.97 -> 13.77. One pair each: 29K-token chat step 15.76 -> 15.69, mixed 15.10 -> 14.96. Quality 96/96 and 3/3 twice.
+- No gain: `STRATA_L3_PF=1` (next layer's likely experts read into the caches early): step 14.42 against 14.18, 2 runs each.
+
+## Test copy: lane swaps in registers (`__shfl_xor_sync`, not settled)
+
+Taken out again on 2026-12-24; the notes below are from the run with it in.
+
+- HIP's `__shfl_xor` compiles to `ds_bpermute`; the expert kernels hold 100 to 190 each. `hip_compat/intrinsics.hpp` now uses DPP row_xmask and v_permlanex16 on gfx10+ (`-DSTRATA_NO_SHFL_DPP` for the old way). The `.cu` files do not track headers: touch them all to rebuild (245 s).
+- Against the previous binary: temperature 0, 2 runs each, step 13.80 against 13.82 ms; normal settings, 3 each, 14.35 against 14.43 (250.1 against 246.2 tok/s): no gain outside the noise. One pair each: 29K-token chat 15.78 -> 15.09, mixed 15.19 -> 15.01. The long chat needs more pairs.
+- Quality 96/96 and 95/96 (one "what does this Python print" answer: 4260 for 4269), 3/3 twice. The earlier runs that day were 96/96. Not explained: run quality several times on both binaries before keeping this. `build-hip/strata-before-dpp` is the binary without it.
+- Not worth doing: a register version of the dense Q8_0 products. The 8192- and 4096-row ones run at 38 and 21 us against 29 and 14 at full memory speed, and the 512-row ones run beside the experts.
