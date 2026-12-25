@@ -52,6 +52,7 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "s26_tsum.cuh"
+#include "rv_q8.hpp"
 #if !defined(STRATA_HIP_GFX906)
 #include "q8_1_il.cuh"
 #endif
@@ -1980,6 +1981,10 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS <= 8)
+        if (rvq8::launch<NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_RV
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
@@ -2876,6 +2881,14 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
     // Supported dense formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) already run single-pass ncols=9..16 in dense_i8_tc_mmvq;
     // any remaining fallback splits ncols > 8 into <= 8-column chunks (2..8 here, or single-column if rem == 1).
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) switch (ncols) {   // STRATA_WIDE_RV
+#define RVW(K) case K: if (rvq8::launch<K>(weights, x_q8_1, y, n_in, n_out, s)) return; break;
+        RVW(9) RVW(10) RVW(11) RVW(12) RVW(13) RVW(14) RVW(15) RVW(16)
+#undef RVW
+        default: break;
+    }
+#endif
     if (ncols > 8) {
         const std::size_t x_col_bytes = std::size_t(n_in / 32) * sizeof(Q81Block);
         const auto* xb = static_cast<const uint8_t*>(x_q8_1);

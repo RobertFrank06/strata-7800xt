@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/rv_head.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
@@ -30,6 +31,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/overlap.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -117,6 +119,8 @@ Rtx30DpendPool& rtx30_dpend_pool() {
 
 #endif  // STRATA_RTX30_CUDA
 using Clock = std::chrono::steady_clock;
+/// STRATA_DF2_BESIDE=1: jobs of the drafter that do not need each other run side by side (needs the 7800xt/pm4 launcher; without it the order stays strict)
+bool df2_beside() { static const bool on = [] { const char* e = std::getenv("STRATA_DF2_BESIDE"); return e != nullptr && e[0] == '1'; }(); return on; }
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 bool mapped(size_t bytes, void** h, void** d) {
@@ -204,7 +208,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #endif  // STRATA_RTX30_CUDA
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
-    fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
+    fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(kc_side_); fr(vc_side_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (!dhead_shared_ && !blob_shared_) {
         if (dhead_ != nullptr && head_type_ == 14) kernels::native_q6_k_unpack(dhead_);
@@ -220,6 +224,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (cs2_) cudaStreamDestroy(cs2_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (ev_round_) cudaEventDestroy(ev_round_);
     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : ev_hs_) if (e) cudaEventDestroy(e);
     if (ev_a_) cudaEventDestroy(ev_a_);
@@ -764,6 +769,12 @@ bool Dflash2Drafter::alloc(std::string& err) {
     }
     // R9700 / CUDA KQP Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on active draft switch;
     // solo drafter only - batch slot clones never receive QSA selection rows and copy_state_from only copies kring/vring/tag).
+    if (df2_beside() && (cudaMalloc((void**) &kc_side_, (size_t) L_ * B * NKV_ * HD_ * sizeof(float)) != cudaSuccess ||
+                         cudaMalloc((void**) &vc_side_, (size_t) L_ * B * NKV_ * HD_ * sizeof(float)) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        if (kc_side_) cudaFree(kc_side_);
+        kc_side_ = vc_side_ = nullptr;
+    }
     sparse_kv_on_ = !blob_shared_ && ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     if (sparse_kv_on_) {
         int def_long_cap = 24576;
@@ -925,7 +936,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         err = "dflash2: token outside the target vocabulary in the draft subset";
         return false;
     }
-    if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+    inplace_ = head_inplace() && !vocab.empty() && (head_device < 0 || head_device == device_) && !head->is_split() && head->type() == 14 && N_ == 2048;
+    if (inplace_) {
+        head_rows = (int64_t) vocab.size();   // hw stays the target's head; only screen_ reads it, through dvocab_
+    } else if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
         dhead_ = const_cast<uint8_t*>(shared_.rows);
@@ -1028,6 +1042,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
 #endif
     if (!bind_raw(embed, hw, eff_head_type, head_rows, vocab, err)) return false;
+    if (screen_ == nullptr) screen_ = kernels::rv_head_create(head_w_, head_type_, N_, (int) n_dvocab_, "drafter", inplace_ ? dvocab_ : nullptr);
+    if (inplace_ && screen_ == nullptr) { err = "dflash2: STRATA_DF2_HEAD_INPLACE=1 needs the two-stage head, which could not be made"; return false; }
     if (dhead_ != nullptr && !dhead_shared_ && head_type_ == 14 && kernels::native_q6_k_packed_enabled()) {
         kernels::native_q6_k_pack(dhead_, (int) N_, (int) n_dvocab_, "dflash2 draft head");
     }
@@ -1110,7 +1126,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
 #endif
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * eff_row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                 (double) (n_dvocab_ * eff_row_bytes) / 1048576.0, inplace_ ? ", read from the target's head, no second copy" : dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
@@ -1144,6 +1160,23 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
             if (fork_) {
                 for (int l = 0; l < L_; ++l) cudaEventRecord(ev_ctx_[l], cs);
             }
+            return true;
+        }
+        if (kc_side_ != nullptr && !fork_ && !(ring_bf16_ && sparse_kv_on_ && kpool_[0] != nullptr) && n <= kRows) {
+            const size_t one = (size_t) kRows * NKV_ * HD_;
+            for (int l = 0; l < L_; ++l) {   // all layers' products side by side, then all their ring writes
+                const std::string p = "layers." + std::to_string(l) + ".self_attn.";
+                if (l > 0) overlap_mark(cs);
+                gemm({(p + "k_proj.weight").c_str(), (p + "v_proj.weight").c_str()}, {kc_side_ + l * one, vc_side_ + l * one}, n, cs, xq, xd, true);
+            }
+            stamp("gemm:kp");
+            for (int l = 0; l < L_; ++l) {   // (tag_ gets the same values from every layer)
+                if (l > 0) overlap_mark(cs);
+                const float *k = kc_side_ + l * one, *v = vc_side_ + l * one, *g = f32("layers." + std::to_string(l) + ".self_attn.k_norm.weight");
+                if (ring_bf16_) df2_kv_ring_bf16(k, v, g, pos, rt_ctx_, static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, ep);
+                else df2_kv_ring(k, v, g, pos, rt_ctx_, static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, ep);
+            }
+            stamp("df2_kv_ring");
             return true;
         }
         for (int l = 0; l < L_; ++l) {
@@ -1302,10 +1335,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!fused_short_done) {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-                if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+                if (il_on && !inplace_ && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                     native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                     native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
-                } else
+                } else if (screen_ != nullptr)
+                    rv_head_run(screen_, xq_, logits_, ndraft_, cs);
+                else
                     native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
                 stamp("native_mmvq");
                 df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
@@ -1319,7 +1354,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             stamp("df2_topk");
         }
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
+        else {
+            if (df2_beside()) kernels::overlap_mark(cs);   // beside the last job of the top-k
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
+        }
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
         const auto& succ_t = find("candidate_selector.successor_codebook");
@@ -1442,6 +1480,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 }
 
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
+    if (parent.inplace_) { err = "dflash2: STRATA_DF2_HEAD_INPLACE=1 does not combine with batch slots"; return false; }
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
@@ -2524,7 +2563,17 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         ++rounds;
         return true;
     }
-    return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
+    if (!draft_launch(taps, n_new, pos0, anchor, err)) { after_launch_ = nullptr; return false; }
+    if (after_launch_) {
+        const auto f = std::move(after_launch_);
+        after_launch_ = nullptr;
+        const OnDevice on_device(device_);
+        if (ev_round_ == nullptr && cudaEventCreate(&ev_round_) != cudaSuccess) { (void) cudaGetLastError(); ev_round_ = nullptr; }
+        round_ev_ = !pending_block_ && ev_round_ != nullptr && cudaEventRecord(ev_round_, cs_) == cudaSuccess;
+        if (round_ev_) (void) cudaStreamQuery(cs_);
+        if (!f(err)) { round_ev_ = false; return false; }
+    }
+    return draft_finish(drafts, probs, err);
 }
 
 bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
@@ -2955,7 +3004,9 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (!ensure_drafts(1, drafts, probs, err)) return false;
-    if (!partial_block_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    const bool own_ev = round_ev_;
+    round_ev_ = false;
+    if (!partial_block_ && (own_ev ? cudaEventSynchronize(ev_round_) : cudaStreamSynchronize(cs_)) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < (split_head_ && !tree_mode_ ? head_done_ : ndraft_);
@@ -3069,10 +3120,12 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-        if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
+        if (il_on && !inplace_ && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
             native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
             native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
-        } else
+        } else if (inplace_)
+            rv_head_run(screen_, xq_, logits_, n_out_rows, cs);
+        else
             native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, n_out_rows, topscratch_, topval_, toptok_, cs);
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
@@ -3224,7 +3277,8 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
         df2_gather_2br_rows(fn_, n_prefix, m, N_, fn_2br_, cs);
         native_quantize_q8_1(fn_2br_, xq_, N_, m2, cs);
         df2_quant_rows(fn_2br_, N_, m2, xqp_, xdp_, cs);
-        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
+        if (inplace_) rv_head_run(screen_, xq_, logits_, m2, cs);
+        else native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, m2, cs);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, m, topscratch_, topval_, toptok_, cs);
         df2_topk(logits_ + (size_t) m * (size_t) n_dvocab_, (int) n_dvocab_, dvocab_, m, topscratch_,
                  topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u, cs);
@@ -3534,6 +3588,7 @@ bool Dflash2Drafter::can_draft_slots(const BatchSlotItem* items, int n_items) co
 }
 
 bool Dflash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err) {
+    if (inplace_) { err = "dflash2: STRATA_DF2_HEAD_INPLACE=1 does not combine with batch slots"; return false; }
     if (!can_draft_slots(items, n_items)) { err = "dflash2: draft_slots preconditions not met"; return false; }
     if (!ensure_batch_work(err)) return false;
     const OnDevice on_device(device_);

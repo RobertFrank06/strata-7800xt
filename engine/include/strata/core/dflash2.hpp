@@ -36,6 +36,8 @@
 
 namespace strata::poly { class DmtpDrafter; }
 
+namespace strata::kernels { struct RvHead; }
+
 namespace strata::core {
 
 class NativeHead;
@@ -66,6 +68,11 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_HEAD_INPLACE=1 (with STRATA_HEAD_SCREEN=1): the draft vocabulary's rows are read from the target's own head, no second copy of them
+    static bool head_inplace() {
+        const char *e = std::getenv("STRATA_DF2_HEAD_INPLACE"), *s = std::getenv("STRATA_HEAD_SCREEN");
+        return e != nullptr && e[0] == '1' && s != nullptr && std::atoi(s) != 0 && !head_native();
+    }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -193,6 +200,9 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
+    /// draft() calls this once between its launch and its wait, and then waits for its own work only (an event), not for what the
+    /// call queued behind it: HIP runs all streams of a card through one hardware queue.
+    void set_after_launch(std::function<bool(std::string&)> f) { after_launch_ = std::move(f); }
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     void enable_shared_head() {}
     static bool shared_head(Dflash2Drafter**, int, std::string&) { return true; }
@@ -298,6 +308,9 @@ private:
     bool split_block_ = false;
     bool pending_block_ = false;
     bool partial_block_ = false;
+    std::function<bool(std::string&)> after_launch_;
+    cudaEvent_t ev_round_ = nullptr;   // the round's end, recorded when after_launch_ is set
+    bool round_ev_ = false;
     cudaGraphExec_t slot_graph_ = nullptr;
     Dflash2Drafter* partners_[2] = {};
     bool joint_block(Dflash2Drafter** slots, std::string& err);
@@ -346,9 +359,11 @@ private:
     // target pieces
     EmbedFn embed_;
     const void* head_w_ = nullptr;
+    kernels::RvHead* screen_ = nullptr;   // the draft head's 2-bit copy (STRATA_HEAD_SCREEN=1), kept for the drafter's life
     int head_type_ = -1;
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
+    bool inplace_ = false;          ///< head_w_ is the target's whole head, read through dvocab_ by screen_ only
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
@@ -375,6 +390,7 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
+    float *kc_side_ = nullptr, *vc_side_ = nullptr;   ///< STRATA_DF2_BESIDE: kc_ / vc_ of every layer, so the layers can run side by side
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;

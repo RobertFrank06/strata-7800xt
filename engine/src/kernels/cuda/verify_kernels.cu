@@ -2329,7 +2329,14 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
         const char* dbg = std::getenv("STRATA_DBG_GDN");
-        return (sp && std::atoi(sp) == 1) || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+        bool split = sp && std::atoi(sp) == 1;
+#if defined(__HIPCC__)
+        // STRATA_GDN_SPLIT=1 is a gfx11 default for the window's kernels and took the commit with it: 60 jobs in a line, 0.66 ms a round on a 7800 XT.
+        // STRATA_GDN_COMMIT_LAYERS=0 keeps that.
+        const char* cl = std::getenv("STRATA_GDN_COMMIT_LAYERS");
+        if (!(cl && cl[0] == '0')) split = false;
+#endif
+        return split || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
     }();
     // n_max: the window's rows (kVerifyLongT with --lookup-max-t; both kernels loop over the kept rows, no per-row arrays)
     if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr ||

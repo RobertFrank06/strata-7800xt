@@ -2670,6 +2670,14 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+// The same without per-query keys.  Indexing srow by query makes the compiler keep a copy of it in scratch memory, and a kernel with scratch
+// memory cannot be launched natively (7800xt/pm4).
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_plain_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                                                              const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq,
+                                                                              int64_t max_blocks, float* __restrict__ out, bool early_exit) {
+    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, QsaScoreRows{});
+}
+
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 // Single-read 0-ULP exact QSA block scorer for nq in [9, 16] on R9700 (gfx1201, 32 KiB LDS): reads 128K pooled ONCE.
 constexpr int MQ16 = 16;
@@ -4244,7 +4252,9 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
-        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
+        static const bool plain = [] { const char* v = std::getenv("STRATA_SCORES_PLAIN"); const bool on = v && std::atoi(v) != 0; if (on) std::fprintf(stderr, "strata: block scores without scratch memory\n"); return on; }();
+        if (plain) block_scores_plain_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, dispatch_policy.early_exit);
+        else block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
                                                                                      max_blocks, scores, dispatch_policy.early_exit);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }

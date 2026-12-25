@@ -15,6 +15,7 @@ inline bool on() {
     static const bool v = [] { const char* e = std::getenv("STRATA_BF16_RV"); if (e) return std::atoi(e) != 0; hipDeviceProp_t p{}; int d = 0; return hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0; }();
     return v;
 }
+inline bool wide_on() { static const bool v = [] { const char* e = std::getenv("STRATA_WIDE_RV"); return e == nullptr || std::atoi(e) != 0; }(); return v; }   // 9..16 tokens too
 // GDN: rows 0 .. heads-1 are alpha (w), the next `heads` beta (w2), with the recurrence's activations; otherwise y = W x
 template <int T, int RPB, bool GDN>
 __global__ void __launch_bounds__(256) rv_bf16_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w, const uint16_t* __restrict__ w2,
@@ -59,11 +60,12 @@ __global__ void __launch_bounds__(256) rv_bf16_rows_kernel(const float* __restri
 // false: not this kernel's shape
 template <bool GDN, int RPB = 8>
 inline bool launch(const float* x, int64_t ldx, const uint16_t* w, const uint16_t* w2, float* y, float* y2, int64_t ldy, int n_in, int n_out, int n_tok, const float* dt, const float* sa, cudaStream_t st) {
-    if (!on() || n_in != 2048 || n_tok < 1 || n_tok > 8 || n_out <= 0 || n_out % RPB != 0) return false;
+    if (!on() || n_in != 2048 || n_tok < 1 || n_tok > (wide_on() ? 16 : 8) || n_out <= 0 || n_out % RPB != 0) return false;
     const unsigned nb = (unsigned) (n_out / RPB) * (GDN ? 2 : 1);
     switch (n_tok) {
 #define STRATA_RV_CASE(T) case T: rv_bf16_rows_kernel<T, RPB, GDN><<<nb, 256, 0, st>>>(x, ldx, w, w2, y, y2, ldy, n_out, dt, sa); break;
         STRATA_RV_CASE(1) STRATA_RV_CASE(2) STRATA_RV_CASE(3) STRATA_RV_CASE(4) STRATA_RV_CASE(5) STRATA_RV_CASE(6) STRATA_RV_CASE(7) STRATA_RV_CASE(8)
+        STRATA_RV_CASE(9) STRATA_RV_CASE(10) STRATA_RV_CASE(11) STRATA_RV_CASE(12) STRATA_RV_CASE(13) STRATA_RV_CASE(14) STRATA_RV_CASE(15) STRATA_RV_CASE(16)
 #undef STRATA_RV_CASE
     }
     return true;

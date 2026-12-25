@@ -452,6 +452,24 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
 // gopinath87607), which agree with llama.cpp and with each other.
 constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q4_1 = 2, VDR_Q4_0 = 2, VDR_Q8_0 = 2, VDR_Q6_K = 1;
 
+// sum x scale: both far below 2^23, so the 24-bit product is exact (the compiler takes the slow 32-bit one by itself)
+#if defined(__HIPCC__)
+#define STRATA_MUL24(a, b) __mul24((a), (int) (b))
+#else
+#define STRATA_MUL24(a, b) ((a) * (b))
+#endif
+// a weight row's address, equal in the 32 lanes of a warp: in scalar registers and typed as video memory (the compiler
+// sees neither, and reads through flat_load with a 64-bit sum per lane).  Only where a wave is one warp (gfx11 builds).
+__device__ __forceinline__ const uint8_t* warp_row(const uint8_t* p) {
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+    const uint64_t v = (uint64_t) (uintptr_t) p;
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) v), hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (v >> 32));
+    typedef const uint8_t __attribute__((address_space(1)))* Global;
+    return (const uint8_t*) (Global) (uintptr_t) (((uint64_t) hi << 32) | lo);
+#else
+    return p;
+#endif
+}
 __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restrict__ v, const int* __restrict__ u,
                                                              const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
                                                              const half2& dm4, const float* __restrict__ d8) {
@@ -463,8 +481,8 @@ __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restri
         const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
         const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
         const int dot2 = strata_bytesum2(u[2 * i + 1], u[2 * i + 0]);
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);   // the min times the sum of the QUANTIZED activations
+        sumf_d += d8[i] * STRATA_MUL24(dot1, sc[i]);
+        sumf_m += d8[i] * STRATA_MUL24(dot2, m[i]);   // the min times the sum of the QUANTIZED activations
     }
     const float2 dm4f = __half22float2(dm4);
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -485,8 +503,8 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(const int* __restri
         const int v1i = vl1i | vh1i;
         const int dot1 = ggml_cuda_dp4a(v0i, u[2 * i + 0], ggml_cuda_dp4a(v1i, u[2 * i + 1], 0));
         const int dot2 = strata_bytesum2(u[2 * i + 0], u[2 * i + 1]);
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * STRATA_MUL24(dot1, sc[i]);
+        sumf_m += d8[i] * STRATA_MUL24(dot2, m[i]);
     }
     const float2 dm5f = __half22float2(dm5);
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
@@ -502,6 +520,18 @@ __device__ __forceinline__ void k_scale_min(const uint8_t* scales8, int bq8_offs
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
     aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
     aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+}
+// the same from a Q4_K / Q5_K block's first 16 bytes (both steps, then the 12 bytes of scales), read as one load
+__device__ __forceinline__ void k_head_load(const void* block, int bq8_offset, uint16_t aux[2], half2& dm) {
+    struct alignas(4) Head { uint32_t w[4]; };
+    const Head h = *(const Head*) block;
+    const int j = bq8_offset / 2, sh = 16 * (j & 1);
+    const uint32_t s0 = h.w[1] >> sh, s2 = h.w[2] >> sh, s4 = h.w[3] >> sh;
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    static_assert(sizeof(half2) == 4);
+    memcpy(&dm, &h.w[0], 4);
 }
 __device__ __forceinline__ float vec_dot_q4_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -1672,8 +1702,7 @@ template<> struct S27<12> {   // Q4_K
         const int* q4 = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
         r.v[0] = q4[0];
         r.v[1] = q4[4];
-        k_scale_min(b->scales, bq8_offset, r.aux);
-        r.dm = b->dm;
+        k_head_load(b, bq8_offset, r.aux, r.dm);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1705,8 +1734,7 @@ template<> struct S27<13> {   // Q5_K
         r.vl[1] = ql[4];
         r.vh[0] = qh[0] >> bq8_offset;
         r.vh[1] = qh[4] >> bq8_offset;
-        k_scale_min(b->scales, bq8_offset, r.aux);
-        r.dm = b->dm;
+        k_head_load(b, bq8_offset, r.aux, r.dm);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -8520,8 +8548,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                 if (c0 == e0) hint(p + 1);
 #endif
                 const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
-                const uint8_t* w0 = wrow(i0);
-                const uint8_t* w1 = wrow(i1);
+                const uint8_t* w0 = warp_row(wrow(i0));
+                const uint8_t* w1 = warp_row(wrow(i1));
                 auto pass = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     float s0[NTC], s1[NTC];

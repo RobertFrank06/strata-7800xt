@@ -1845,6 +1845,20 @@ int shared_expert_w64_tc_min_tok() {
 #endif
 }
 
+void shared_expert_stage(int stage, int n_tok, const float* x, const void* x_q8_1, const NativeSharedWeights& nw,
+                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream) {
+    switch (stage) {
+        case 0: bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream); break;
+        case 1: native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream); break;
+        case 2: native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream); break;
+        case 3: native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream); break;
+        case 4: native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream); break;
+        case 5: launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, (cudaStream_t) stream); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_stage: ") + cudaGetErrorString(e));
+}
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
 #ifdef STRATA_WITH_LOOP

@@ -118,6 +118,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 /// x_q8_1_ready: the q8_1 image of x (n_tok rows), already quantized by the caller with the same quantizer (the
 /// same bytes native_quantize_q8_1 writes): its gate/up read it and x is not quantized again, and the SwiGLU and
 /// its q8_1 run as one launch (same values). Null: the separate launches.
+/// One step of shared_expert_multi, for callers that place the steps beside other jobs (STRATA_SH_MAIN): 0 the scalar gate's row,
+/// 1 gate, 2 up (both read x_q8_1), 3 SwiGLU into nw.q8_1, 4 down, 5 sigmoid and scale.  0, 1 and 2 do not depend on each other.
+void shared_expert_stage(int stage, int n_tok, const float* x, const void* x_q8_1, const NativeSharedWeights& nw,
+                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream);
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,

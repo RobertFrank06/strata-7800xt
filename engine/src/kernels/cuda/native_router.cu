@@ -21,11 +21,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/overlap.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -258,6 +260,142 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     selected_sum = max(selected_sum, 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
+#if defined(__HIPCC__)
+// route_topk_logits<256, 8>, doorbell_publish_res_kernel and resident_hits_plan_kernel in one launch (n_tok <= 16).  The same
+// ids, weights, plan and doorbell bits.  The doorbell rings before the plan is written: the host reads only x_out / ids_out.
+constexpr int RP_MAX = 128;
+__launch_bounds__(1024, 1)
+__global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int32_t* __restrict__ ids_, float* __restrict__ weights_,
+                                         int n_tok, const float* __restrict__ x, int nx, const int32_t* __restrict__ res,
+                                         float* x_out, int32_t* ids_out, uint32_t* seq, const uint8_t* cache_base,
+                                         const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl,
+                                         long long capx) {
+    constexpr int NE = 256, K = 8, V = NE / 32, NW = RP_MAX / 32;
+    __shared__ int32_t s_e[RP_MAX];
+    __shared__ int32_t s_ids[RP_MAX];
+    __shared__ int32_t s_excl[RP_MAX];
+    __shared__ int32_t s_wsum[NW];
+    const int tid = (int) threadIdx.x, lane = tid & 31, tk = tid >> 5;
+    const int n = n_tok * K;
+    if (tk < n_tok) {   // route_topk_logits, one warp per token
+        const float* logits = logits_ + (size_t) tk * NE;
+        float values[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            values[i] = logits[lane + i * 32];
+            if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        }
+        float sel_logit = -FLT_MAX;
+        float top0_logit = -FLT_MAX;
+#pragma unroll
+        for (int rank = 0; rank < K; ++rank) {
+            float best = values[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < V; ++i) {
+                    if (lane + i * 32 == expert) values[i] = -INFINITY;
+                }
+                ids_[tk * K + rank] = expert;
+                s_e[tk * K + rank] = expert;
+            }
+            if (rank == lane) sel_logit = best;
+        }
+        const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+        float selected_sum = w_raw;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+        selected_sum = max(selected_sum, 6.103515625e-5f);
+        if (lane < K) weights_[tk * K + lane] = w_raw / selected_sum;
+    }
+    __syncthreads();
+
+    int32_t eid = -1, slot = -1;   // doorbell_publish_res_kernel
+    if (tid < n) {
+        eid = s_e[tid];
+        slot = (eid >= 0 && eid < NE) ? res[eid] : -1;
+        ids_out[tid] = eid;
+    }
+    if (tid < RP_MAX) s_ids[tid] = slot >= 0 ? eid : -1;
+    if (__syncthreads_or(tid < n && slot < 0)) {
+        for (int i = tid; i < nx; i += blockDim.x) x_out[i] = x[i];
+        __threadfence_system();
+    } else if (tid < n) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        __threadfence_system();
+    }
+
+    const bool hit = tid < n && slot >= 0;   // resident_hits_plan_kernel
+    int first_j = tid, rank_in_group = 0, count_same = 0;
+    if (hit) {
+        for (int j = 0; j < n; ++j) {
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank_in_group;
+                ++count_same;
+            }
+        }
+    }
+    const bool is_first = hit && first_j == tid;
+    const int my_pack = is_first ? ((count_same << 16) | 1) : 0;
+    int pref = my_pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    if (tid < RP_MAX) {
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[tk] = pref;
+    }
+    __syncthreads();
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (is_first) {
+        int tot = s_excl[tid];
+        for (int w = 0; w < tk; ++w) tot += s_wsum[w];
+        const int grp = tot & 0xffff;
+        ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp] = tot >> 16;
+    }
+    if (hit) {
+        int tot = s_excl[first_j];
+        for (int w = 0; w < (first_j >> 5); ++w) tot += s_wsum[w];
+        const int out = (tot >> 16) + rank_in_group;
+        dst[out] = tid;
+        tok[out] = tid / K;
+    }
+    if (tid == 0) {
+        int tot = 0;
+        for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+        const int groups = tot & 0xffff, entries = tot >> 16;
+        start[groups] = entries;
+        start2[0] = entries;
+        pl[0] = groups;
+        pl[1] = entries;
+        pl[2] = 0;
+    }
+}
+#endif
 #endif
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -312,6 +450,22 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
         logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+bool native_route_publish_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x, int nx,
+                               const int32_t* res_layer, float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                               const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                               long long capx, void* stream) {
+#if defined(__HIPCC__)
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROUTE_PUB"); return e == nullptr || e[0] != '0'; }();
+    if (!on || n_tok < 1 || n_tok > RP_MAX / 8 || res_layer == nullptr) return false;
+    route_publish_plan_256x8<<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+#else
+    return false;
+#endif
 }
 #endif
 
@@ -392,3 +546,28 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 }
+
+namespace strata::kernels {
+int overlap_bits() { static const int v = [] { const char* e = std::getenv("STRATA_OVERLAP"); return e ? std::atoi(e) : 0; }(); return v; }
+__global__ void overlap_mark_kernel(unsigned long long magic) { (void) magic; }
+void overlap_mark(void* stream) {
+#if defined(__HIPCC__)
+    overlap_mark_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(0x31564F3447505453ull);   // pm4.cpp: OVERLAP
+#else
+    (void) stream;
+#endif
+}
+// few waves, so the job beside it keeps its slots: 128 blocks of one wave, a load every 128 bytes
+__global__ void __launch_bounds__(32) cache_touch_kernel(const uint8_t* __restrict__ p, int lines, float* __restrict__ out) {
+    float s = 0.0f;
+    for (int i = blockIdx.x * 32 + threadIdx.x; i < lines; i += gridDim.x * 32) s += *(const float*) (p + (size_t) i * 128);
+    if (s == 1.2345e-30f && lines < 0) *out = s;
+    asm volatile("" : : "v"(s));
+}
+void cache_touch(const void* p, size_t n, void* stream) {
+    cache_touch_kernel<<<128, 32, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const uint8_t*>(p), (int) (n / 128), nullptr);
+}
+static thread_local const void* hint_p = nullptr; static thread_local size_t hint_n = 0;
+void cache_hint(const void* p, size_t n) { hint_p = p; hint_n = n; }
+bool cache_hint_take(const void** p, size_t* n) { *p = hint_p; *n = hint_n; hint_p = nullptr; hint_n = 0; return *p != nullptr && *n > 0; }
+}  // namespace strata::kernels

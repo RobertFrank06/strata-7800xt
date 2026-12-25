@@ -23,6 +23,12 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 #ifdef STRATA_Q4_OPT
 /// 256 / 8 only, q4_lite builds (qwen4-opt): top-8 on the logits, softmax over the 8 selected ones.  logits [n_tok, 256], ids / weights [n_tok, 8].
 void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+/// HIP: native_router_topk_logits + doorbell_publish_res + resident_hits_plan in one launch, the same bits (256 x 8, n_tok <= 16).
+/// False: nothing was launched, make the three calls.  STRATA_ROUTE_PUB=0 turns it off.
+bool native_route_publish_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const float* x, int nx,
+                               const int32_t* res_layer, float* x_out, int32_t* ids_out, uint32_t* d_seq,
+                               const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                               long long capx, void* stream);
 #endif
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.

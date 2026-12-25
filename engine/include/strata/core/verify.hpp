@@ -152,6 +152,7 @@ public:
     bool run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
                   int32_t* out, std::string& err);
     /// R9700 (STRATA_R9700_Q4=1): verify a compact T<=16 rooted tree (zero-copy split-8 DFS GDN + QSA ancestor append).
+    void screen_compare(int T) const;   ///< STRATA_HEAD_SCREEN_CHECK=1: the two-stage head's logits against the full matrix's
     bool run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
                     int32_t* out, std::string& err);
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
@@ -460,6 +461,10 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device), on
     /// this stage and every later one; false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
+    /// STRATA_COMMIT_LATE: hold_commit makes the next commit() do everything but launch its graph; flush_commit launches it
+    /// (nothing to do when none is due).  Nothing may touch the session's device state in between.
+    void hold_commit() { commit_hold_ = true; }
+    bool flush_commit(std::string& err);
     /// #5188 (--prefill-head-alias): every captured window graph is destroyed, so the next window of each size captures
     /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
     /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
@@ -836,6 +841,7 @@ private:
     size_t dev_skip_n_ = 0;
     strata::core::VerifyBitplaneState<strata::kernels::kVerifyLongT, strata::spec::TreePlan16::kMaxT> bp_state_;
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
+    bool screen_serves_sampler() const;                                 ///< the two-stage head's exact rows cover everything this request's sampler can pick
     void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when the last launched graph used bit-plane head
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
@@ -1058,6 +1064,8 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    bool commit_hold_ = false, commit_due_ = false;   // hold_commit / flush_commit
+    int32_t *h_spec_stage_ = nullptr, *m_spec_stage_ = nullptr;   // STRATA_EARLY_SAMPLE: mapped copy of the drafts and q rows
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
 #ifdef STRATA_WITH_LOOP

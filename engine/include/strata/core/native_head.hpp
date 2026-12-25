@@ -9,6 +9,8 @@ namespace strata::kernels {
 struct BitplaneHeadHandle;
 }
 
+namespace strata::kernels { struct RvHead; }
+
 namespace strata::core {
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
@@ -42,6 +44,8 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
+    /// The 2-bit copy that finds the rows worth scoring (STRATA_HEAD_SCREEN=1 on gfx11), or nullptr.
+    strata::kernels::RvHead* screen() const { return screen_; }
     /// Monotonic generation incremented each time `bitplane_` is allocated or destroyed; lets callers invalidate captured graphs.
     uint64_t bitplane_gen() const { return bitplane_gen_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
@@ -64,6 +68,7 @@ private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
+    strata::kernels::RvHead* screen_ = nullptr;
 #ifdef STRATA_RTX30_CUDA
     mutable strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
 #else  // not STRATA_RTX30_CUDA: the base text

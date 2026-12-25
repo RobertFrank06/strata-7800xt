@@ -11,6 +11,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/overlap.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -5825,10 +5826,40 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #define STRATA_GR_RV_BUILD 1
 #include "fused_gr_rv.hpp"
-static bool gr_rv_on(const GrMulti& m, int T) {
+template <class M> static bool gr_rv_on(const M& m, int T) {
     static const bool on = [] { const char* v = std::getenv("STRATA_GR_RV"); if (v) return std::atoi(v) != 0; hipDeviceProp_t p{}; int d = 0; return hipGetDevice(&d) == hipSuccess && hipGetDeviceProperties(&p, d) == hipSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0; }();
     if (!on || (m.a[0].q8_inject == nullptr && m.a[0].w_inject != nullptr)) return false;
     for (int k = 1; k < T; ++k) if (m.a[k].apply != m.a[0].apply || m.a[k].w_norm != m.a[0].w_norm) return false;   // the kernels read token 0's
+    return true;
+}
+#endif
+#if defined(STRATA_GR_RV_BUILD)
+// 9..16 tokens in one read: each token's result is the narrow window's kernel's.  STRATA_WIDE_RV=0 turns it off.
+template <int T> static void gr_rv_wide_launch(const GrMultiW& m, float* part, float* ssg, cudaStream_t st) {
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        gr_down_rv_kernel<T, 16, 4><<<dim3(LR / 16 + 1, Q8_NKC), 128, 0, st>>>(m, part, ssg);
+        gr_up_rf_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+    }
+}
+static bool gr_rv_wide(const FusedGrArgs* a, int n, float* xn, cudaStream_t st, bool* q8) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_WIDE_RV"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!on || !(N == 2048 && HC == 4 && LR == 256) || n < 9 || n > 16 || a == nullptr || xn == nullptr || a[0].q8_down == nullptr || a[0].q8_up == nullptr) return false;
+    GrMultiW m; bool q = true;
+    for (int k = 0; k < n; ++k) {
+        m.a[k] = a[k]; q = q && a[k].q8_mixed != nullptr;
+        if (!a[k].R || !a[k].rs || !a[k].mixed || (a[k].q8_inject && !a[k].inject_out) || (a[k].apply && (!a[k].bo_prev || !a[k].inj_prev || !a[k].R_out)) || a[k].q8_down != a[0].q8_down || a[k].q8_up != a[0].q8_up || a[k].q8_inject != a[0].q8_inject) return false;
+    }
+    if (!gr_rv_on(m, n)) return false;
+    if (!q) for (int k = 0; k < n; ++k) m.a[k].q8_mixed = nullptr;
+    float* ssg = xn + (size_t) n * Q8_NKC * PR;
+    switch (n) {
+        case 9: gr_rv_wide_launch<9>(m, xn, ssg, st); break;   case 10: gr_rv_wide_launch<10>(m, xn, ssg, st); break;
+        case 11: gr_rv_wide_launch<11>(m, xn, ssg, st); break; case 12: gr_rv_wide_launch<12>(m, xn, ssg, st); break;
+        case 13: gr_rv_wide_launch<13>(m, xn, ssg, st); break; case 14: gr_rv_wide_launch<14>(m, xn, ssg, st); break;
+        case 15: gr_rv_wide_launch<15>(m, xn, ssg, st); break; default: gr_rv_wide_launch<16>(m, xn, ssg, st); break;
+    }
+    if (cudaGetLastError() != cudaSuccess) { std::fprintf(stderr, "fused_gr_read_multi: the wide read did not launch\n"); std::exit(1); }
+    *q8 = q;
     return true;
 }
 #endif
@@ -5982,9 +6013,12 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #if defined(STRATA_GR_RV_BUILD)
     if constexpr (N == 2048 && HC == 4 && LR == 256 && T <= 8) {
         if (gr_rv_on(m, T)) {
+            const void* ahead = nullptr; size_t ahead_n = 0; const bool pf = cache_hint_take(&ahead, &ahead_n);
             gr_down_rv_kernel<T, 16, 4><<<dim3(LR / 16 + 1, Q8_NKC), 128, 0, st>>>(m, part, ssg);
+            if (pf) { overlap_mark((void*) st); cache_touch(ahead, ahead_n / 2, (void*) st); }
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
             gr_up_rf_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+            if (pf) { overlap_mark((void*) st); cache_touch((const uint8_t*) ahead + ahead_n / 2, ahead_n - ahead_n / 2, (void*) st); }
             return;
         }
     }
@@ -11394,6 +11428,9 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
     }
 #endif
     if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+#if defined(STRATA_GR_RV_BUILD)
+    if (bool q8w = false; stamp_buf == nullptr && gr_rv_wide(a, n_tok, xn_scratch, (cudaStream_t) stream, &q8w)) return q8w;
+#endif
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);

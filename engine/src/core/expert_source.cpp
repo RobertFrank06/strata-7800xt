@@ -6239,6 +6239,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !d.plan->host_zeroes_hits);
+    // STRATA_HOST_ZERO=0: with device hits the card never reads the host's rows for its own experts, so the host leaves them alone
+    static const bool host_zero = [] {
+        const char *v = std::getenv("STRATA_HOST_ZERO"), *p = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        return v == nullptr || std::atoi(v) != 0 || (p != nullptr && std::atoi(p) != 0);
+    }();
+    const bool hits_unread = !host_zero && dec_batch && d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && d.plan->device_hits_only && !d.plan->host_zeroes_hits;
     bool any_cpu = false;
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {
@@ -6371,7 +6377,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                      ((gpu_zeroes_hits || hits_unread) && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }

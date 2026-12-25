@@ -1607,6 +1607,7 @@ __device__ __forceinline__ Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
     if (segs.n > 2 && row_g >= segs.s[2].row0) sg = segs.s[2];
     return sg;
 }
+#include "rv_q4.hpp"   // STRATA_DF2_RV4
 
 template <int WARPS, bool COMPUTE, int UNR = 2>
 __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const int8_t* xq_, const float* xd_, int n_in, int ncols) {
@@ -3699,6 +3700,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         }
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (g_gemm_variant == 0 && mats[0].q4 && rv4::launch(segs, xqp, xd, n_in, rows, ncols, st)) { check("rv_q4"); return; }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static const bool tc_gemm_env = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");

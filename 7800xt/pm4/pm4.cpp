@@ -3,6 +3,8 @@
 // ROCr's queue interception hands over the AQL packets HIP writes.  A run of plain kernel dispatches becomes one indirect buffer of PM4 commands behind a
 // vendor packet: a dependent launch costs about 1.5 us that way against 2.8 us from a HIP graph.  Anything not understood stays an AQL packet.
 //   STRATA_PM4_MIN_RUN  shortest run that is converted (4)       STRATA_PM4_MAX_RUN  longest run in one buffer (512)
+// A job of one thread whose first argument is OVERLAP is a mark, not work (engine: pm4_overlap): it is left out, and the job after it starts without waiting
+// for the one before.  Without this library the mark runs as an empty job and the order stays strict.
 //   STRATA_PM4_LIMIT    stop after this many converted jobs (0: never)     STRATA_PM4_STATS=1  counts at exit
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -18,8 +20,8 @@
 namespace {
 CoreApiTable core; AmdExtTable amd;
 long env(const char* n, long d) { const char* v = getenv(n); return v && *v ? atol(v) : d; }
-long min_run = 4, max_run = 512, limit = 0; bool stats = false;
-std::atomic<uint64_t> n_conv{0}, n_disp{0}, n_runs{0}, n_other{0}, w_sig{0}, w_scr{0}, w_prop{0}, w_short{0}, w_grid{0}, n_wait{0}, n_nobar{0};
+long min_run = 4, max_run = 512, limit = 0; bool stats = false, regs_first = false;
+std::atomic<uint64_t> n_conv{0}, n_disp{0}, n_runs{0}, n_other{0}, w_sig{0}, w_scr{0}, w_prop{0}, w_short{0}, w_grid{0}, n_wait{0}, n_nobar{0}, n_over{0};
 
 struct Desc { uint32_t grp, prv, kas, r0; int64_t entry; uint32_t r1[5], rsrc3, rsrc1, rsrc2; uint16_t prop, pre; uint32_t r2; };
 static_assert(sizeof(Desc) == 64);
@@ -46,6 +48,14 @@ struct Queue {
     long reg[0x300];
 };
 struct Vendor { uint16_t header, ven; uint32_t jump[4], remain, res[8]; hsa_signal_t signal; }; static_assert(sizeof(Vendor) == 64);
+constexpr uint64_t OVERLAP = 0x31564F3447505453ull;
+// Reads the arguments of a one-thread kernel once: they may lie in the card's memory.
+bool is_mark(const hsa_kernel_dispatch_packet_t& d) {
+    if (d.grid_size_x != 1 || d.grid_size_y != 1 || d.grid_size_z != 1 || !d.kernarg_address || d.completion_signal.handle) return false;
+    static std::mutex mu; static std::unordered_map<uint64_t, bool> seen; std::lock_guard<std::mutex> g(mu);
+    auto it = seen.find(d.kernel_object); if (it == seen.end()) it = seen.emplace(d.kernel_object, *(const volatile uint64_t*) d.kernarg_address == OVERLAP).first;
+    return it->second;
+}
 constexpr uint32_t JOB_DW = 64;   // the most one job writes, with its 16-dword packet copy
 constexpr uint32_t LIGHT = 0x380, FULL = 0xC3B0;   // GCR_CNTL: L0 / L1 / scalar invalidate; the same and L2 written back and invalidated (RADV's value)
 
@@ -90,12 +100,21 @@ void convert(Queue& q, const hsa_kernel_dispatch_packet_t* d, uint32_t n) {
     uint32_t* const ib = q.mem + (size_t) q.chunk * CHUNK_DW + q.at; uint32_t* const end = ib + n * JOB_DW + 64;
     for (long& r : q.reg) r = -1;
     Writer w{q, ib}; uint32_t* tail = end; bool sys = false; uint32_t a_max = 1, r_max = 1; const hsa_signal_t own = d[n - 1].completion_signal;
+    bool over = false, first = true;
     for (uint32_t i = 0; i < n; ++i) {
-        const auto& a = d[i]; const Kern& k = kern(a.kernel_object); const bool bar = a.header >> HSA_PACKET_HEADER_BARRIER & 1;
+        const auto& a = d[i];
+        if (is_mark(a)) {   // its own fences still count: they move to the next job, which then may not overlap
+            a_max = std::max(a_max, acq(a.header)); r_max = std::max(r_max, rel(a.header)); if (acq(a.header) == 2 || rel(a.header) == 2) sys = true;
+            over = !first && acq(a.header) != 2 && rel(a.header) != 2; n_over++; continue;
+        }
+        const Kern& k = kern(a.kernel_object); const bool bar = (a.header >> HSA_PACKET_HEADER_BARRIER & 1) && !over;
         if (!bar) n_nobar++;
-        if (bar && i) w.drain();   // (the vendor packet's barrier bit covers the first)
+        const bool drain = bar && !first; uint32_t gcr = 0;   // (the vendor packet's barrier bit covers the first)
         a_max = std::max(a_max, acq(a.header)); r_max = std::max(r_max, rel(a.header));
-        if (acq(a.header) == 2 || (sys && bar)) { w.cache(FULL); if (bar) sys = false; } else if (acq(a.header) == 1 || !i) w.cache(LIGHT);
+        if (acq(a.header) == 2 || (sys && bar)) { gcr = FULL; if (bar) sys = false; } else if ((acq(a.header) == 1 && !over) || first) gcr = LIGHT;
+        first = over = false;
+        auto sync = [&] { if (drain) w.drain(); if (gcr) w.cache(gcr); };
+        if (!regs_first) sync();
         w.sh(0x20C, {(uint32_t) (k.pc >> 8), (uint32_t) (k.pc >> 40)});
         w.sh(0x212, {k.rsrc1, k.rsrc2 | ((a.group_segment_size + 511) / 512) << 15});
         w.sh(0x228, {k.rsrc3}); w.sh(0x215, {0});
@@ -105,6 +124,7 @@ void convert(Queue& q, const hsa_kernel_dispatch_packet_t* d, uint32_t n) {
             tail = (uint32_t*) (((uintptr_t) (tail - 16)) & ~(uintptr_t) 63); memcpy(tail, &a, 64); const uint64_t dp = (uint64_t) tail;
             if (k.prop & 8) w.sh(0x240, {(uint32_t) dp, (uint32_t) (dp >> 32), (uint32_t) ka, (uint32_t) (ka >> 32)}); else w.sh(0x240, {(uint32_t) dp, (uint32_t) (dp >> 32)});
         } else if (k.prop & 8) w.sh(0x240, {(uint32_t) ka, (uint32_t) (ka >> 32)});
+        if (regs_first) sync();   // the registers were read while the last job still ran; they are latched at the dispatch
         for (uint32_t x : {0xC0031502u, a.grid_size_x / a.workgroup_size_x, a.grid_size_y / a.workgroup_size_y, a.grid_size_z / a.workgroup_size_z, k.prop & 0x400 ? 0x8005u : 0x5u}) *w.p++ = x;
         if (rel(a.header) == 2) sys = true;
     }
@@ -170,8 +190,8 @@ hsa_status_t queue_create_desc(hsa_agent_t agent, hsa_amd_queue_create_desc_t* d
     return d && n ? first : amd.hsa_amd_queue_create_fn(agent, d, n);
 }
 void report() {
-    fprintf(stderr, "strata pm4: %lu of %lu jobs native in %lu buffers; ended by a signal %lu; kept: scratch %lu, registers %lu, grid %lu, short run %lu; other packets %lu; jobs without barrier %lu; ring waits %lu\n",
-            n_conv.load(), n_disp.load(), n_runs.load(), w_sig.load(), w_scr.load(), w_prop.load(), w_grid.load(), w_short.load(), n_other.load(), n_nobar.load(), n_wait.load());
+    fprintf(stderr, "strata pm4: %lu of %lu jobs native in %lu buffers; ended by a signal %lu; kept: scratch %lu, registers %lu, grid %lu, short run %lu; other packets %lu; jobs without barrier %lu; ring waits %lu; overlap marks %lu\n",
+            n_conv.load(), n_disp.load(), n_runs.load(), w_sig.load(), w_scr.load(), w_prop.load(), w_grid.load(), w_short.load(), n_other.load(), n_nobar.load(), n_wait.load(), n_over.load());
     fprintf(stderr, "strata pm4:   %lu batches; by size 1,2,4,..:", n_batch.load()); for (auto& x : n_len) fprintf(stderr, " %lu", x.load());
     fprintf(stderr, "\nstrata pm4:   barrier packets with 0/1/2+ dependencies: %lu+%lu %lu+%lu %lu+%lu (without+with signal), vendor %lu\n", n_kind[0][0].load(), n_kind[0][1].load(), n_kind[1][0].load(), n_kind[1][1].load(), n_kind[2][0].load(), n_kind[2][1].load(), n_vend.load());
     for (int i = 0; i < 32; ++i) if (n_head[i]) fprintf(stderr, "strata pm4:   barrier %d acquire %d release %d: %lu jobs\n", i >> 4, i >> 2 & 3, i & 3, n_head[i].load());
@@ -180,7 +200,7 @@ void report() {
 extern "C" __attribute__((visibility("default"))) bool OnLoad(HsaApiTable* t, uint64_t, uint64_t, const char* const*) {
     memcpy(&core, t->core_, std::min(sizeof core, (size_t) t->core_->version.minor_id)); memcpy(&amd, t->amd_ext_, std::min(sizeof amd, (size_t) t->amd_ext_->version.minor_id));
     min_run = std::max(1l, env("STRATA_PM4_MIN_RUN", 4)); max_run = std::min(512l, std::max(min_run, env("STRATA_PM4_MAX_RUN", 512))); limit = env("STRATA_PM4_LIMIT", 0);
-    stats = env("STRATA_PM4_STATS", 0) != 0; t->core_->hsa_queue_create_fn = queue_create;
+    stats = env("STRATA_PM4_STATS", 0) != 0; regs_first = env("STRATA_PM4_REGS_FIRST", 0) != 0; t->core_->hsa_queue_create_fn = queue_create;
     if (amd.hsa_amd_queue_create_fn) t->amd_ext_->hsa_amd_queue_create_fn = queue_create_desc;
     fprintf(stderr, "strata pm4: native launches on (runs of %ld to %ld)\n", min_run, max_run); if (stats) atexit(report); return true;
 }

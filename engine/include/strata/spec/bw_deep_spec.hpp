@@ -20,9 +20,22 @@ struct BwDeepSpec {
     static constexpr int kMaxT = 17;
     static constexpr int kMaxK = kMaxT - 1;
 
+    /// Wide solo windows with the DFlash2 drafter: CUDA builds of 17 rows and more (on by default there), AMD builds of 16 rows with STRATA_DEEP_SPEC=1.
+    static bool wide_build(int window_max_t) {
+#if defined(STRATA_USE_HIP)
+        static const bool on = [] { const char* v = std::getenv("STRATA_DEEP_SPEC"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+        return on && window_max_t >= 16;
+#else
+        return window_max_t >= 17 && enabled_env();
+#endif
+    }
+    double slope = 0.048;   // marginal cost of one more row, as a share of a one-row window
+
     // Live EMA verify window latencies (ms) per T in [1..17]
     double cw[kMaxT + 1] = {};
     bool seen[kMaxT + 1] = {};
+    bool met[kMaxT + 1] = {};
+    int slow[kMaxT + 1] = {};   // slow rounds of a size in a row
     double draft_ms = 0.45;
     double b2_ms = 0.35;
     // Online calibration factor mapping drafter probability to realized acceptance (EMA, starts neutral = 1.0)
@@ -32,12 +45,17 @@ struct BwDeepSpec {
     double acc_ema = 0.65;
     int64_t rounds = 0;
 
+#if defined(STRATA_USE_HIP)
+    // RX 7800 XT with experts in RAM: about 10.5 ms for one row, 1 ms for each further one
+    BwDeepSpec() { slope = 0.095; draft_ms = 1.85; b2_ms = 1.2; reset_costs(10.5); }
+#else
     BwDeepSpec() { reset_costs(3.55); }
+#endif
 
     void reset_costs(double t1_ms) {
         for (int t = 1; t <= kMaxT; ++t) {
             // Blackwell sm_120 prior: ~4.8% marginal latency per extra verify row in single-graph TC mode
-            cw[t] = t1_ms * (1.0 + 0.048 * (double) (t - 1));
+            cw[t] = t1_ms * (1.0 + slope * (double) (t - 1));
             seen[t] = false;
         }
         cw[1] = t1_ms;
@@ -62,19 +80,32 @@ struct BwDeepSpec {
             const double f = (double) (t - lo) / (double) (hi - lo);
             return cw[lo] + f * (cw[hi] - cw[lo]);
         }
-        if (lo >= 1) return cw[lo] + (cw[1] * 0.048) * (double) (t - lo);
-        if (hi <= kMaxT) return std::max(0.5, cw[hi] - (cw[1] * 0.048) * (double) (hi - t));
+        if (lo >= 1) return cw[lo] + (cw[1] * slope) * (double) (t - lo);
+        if (hi <= kMaxT) return std::max(0.5, cw[hi] - (cw[1] * slope) * (double) (hi - t));
         return cw[t];
     }
 
     void observe_verify(int t, double ms) {
         if (t < 1 || t > kMaxT || ms <= 0.05 || ms > 500.0) return;
+#if defined(STRATA_USE_HIP)
+        // the first round of a size also pays for its graph's first launch, and a stalled round says nothing about the size
+        if (!met[t]) { met[t] = true; return; }
+        // ... but four slow rounds of a size in a row are its new cost (a long chat), not a stall
+        if (ms > 1.5 * cost_of(t)) {
+            if (++slow[t] < 4) return;
+            slow[t] = 0;
+            cw[t] = ms;
+            seen[t] = true;
+            return;
+        }
+        slow[t] = 0;
+#endif
         if (!seen[t]) {
             cw[t] = ms;
             seen[t] = true;
             if (t == 1) {
                 for (int i = 2; i <= kMaxT; ++i)
-                    if (!seen[i]) cw[i] = ms * (1.0 + 0.048 * (double) (i - 1));
+                    if (!seen[i]) cw[i] = ms * (1.0 + slope * (double) (i - 1));
             }
         } else {
             cw[t] = 0.85 * cw[t] + 0.15 * ms;
@@ -116,6 +147,11 @@ struct BwDeepSpec {
             const double p = std::clamp((double) p_b1[i] * cal_b1, 0.0, 0.995);
             reach *= p;
         }
+#if defined(STRATA_USE_HIP)
+        // Only the second draft (b2_ms) is spent here: choose_t() still decides on the longer window from the block's own probabilities.
+        static const double min_reach = [] { const char* e = std::getenv("STRATA_DEEP_REACH"); return e && e[0] ? std::atof(e) : 0.40; }();
+        return reach >= min_reach;
+#endif
         // Expected extra tokens from Block 2 (~4.5 * reach * cal_b2) must easily beat b2_ms + marginal verify latency!
         const double gain_tok = reach * 4.2 * cal_b2;
         const double base_rate = (1.0 + 4.0 * acc_ema) / std::max(0.5, cost_of(8) + draft_ms);
@@ -144,11 +180,13 @@ struct BwDeepSpec {
             }
         }
         // Snap wide T >= 10 to compact CUDA Graph buckets {11, 13, 15, 17} so graphs stay warm with zero capture thrash.
+#if !defined(STRATA_USE_HIP)
         if (best_t >= 10) {
             int snapped = (best_t % 2 == 0) ? (best_t + 1) : best_t;
             if (snapped > cap_t) snapped = cap_t;
             best_t = snapped;
         }
+#endif
         return best_t;
     }
 };

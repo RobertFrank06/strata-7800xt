@@ -5,6 +5,8 @@
 // The other Q8_0 kernels fetch every multiply's input from shared memory.  Here a lane keeps its 8 columns of every token in registers and the
 // weights stream past.  The same FP32 arithmetic in another summation order (differences near 1e-7).  STRATA_GR_RV=0 turns it off.
 #pragma once
+struct GrMultiW { FusedGrArgs a[16]; };   // a window of 9..16 tokens (STRATA_WIDE_RV)
+template <int T> using RvArgs = std::conditional_t<(T <= kFusedGrMaxT), GrMulti, GrMultiW>;
 typedef uint2 __attribute__((aligned(2))) RvU2;
 struct RvW { uint2 q; float d; };
 __device__ __forceinline__ RvW rv_ld(const uint8_t* blk, int o) { RvW w; const RvU2 v = *(const RvU2*) (blk + 2 + 8 * o); w.q.x = v.x; w.q.y = v.y; w.d = q8_half(*(const uint16_t*) blk); return w; }
@@ -17,7 +19,7 @@ __device__ __forceinline__ float rv_sig(float x) { return rv_rcp(1.0f + __builti
 
 // down: a wave covers 256 of a block's 1024 columns; RB rows a block, AH of them loaded ahead
 template <int T, int RB, int AH>
-__global__ void __launch_bounds__(128) gr_down_rv_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+__global__ void __launch_bounds__(128) gr_down_rv_kernel(RvArgs<T> m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T), WV = Q8_KC / 256;
     static_assert(WV == 4 && LR % RB == 0 && RB % AH == 0);
     __shared__ float red[RB][WV][T];
@@ -93,8 +95,9 @@ __global__ void __launch_bounds__(128) gr_down_rv_kernel(GrMulti m, float* __res
 
 // up: 32 columns of all streams a block, everything it reads is asked for before the first barrier
 template <int T>
-__global__ void __launch_bounds__(Q32_THREADS) gr_up_rf_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
-    static_assert(LR == 256);
+__global__ void __launch_bounds__(Q32_THREADS) gr_up_rf_kernel(RvArgs<T> m, const float* __restrict__ part, const float* __restrict__ ssg) {
+    static_assert(LR == 256 && T <= Q32_WARPS);
+    constexpr int MH = T * LR / 4 > Q32_THREADS ? 2 : 1;   // groups of four values of `lo` a thread makes
     constexpr int P = pow2_ceil(T), RPW = HC * Q32_COLS / Q32_WARPS;
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rsS[T][HC], gwS[T][HC];
@@ -102,7 +105,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_rf_kernel(GrMulti m, const 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, d0 = blockIdx.x * Q32_COLS;
     const int tk = tsum_token<P>(lane); const bool owner = lane == tsum_lane<P>(tk) && tk < T;
     const bool ap = m.a[0].apply;   // one site: every token's
-    RvW w[RPW]; float rv[RPW], wn[RPW], bo[RPW], sg[Q8_CPS]; float4 pp[HC][Q8_CPS]; float ip = 0.0f, eps = 0.0f;
+    RvW w[RPW]; float rv[RPW], wn[RPW], bo[RPW], sg[Q8_CPS]; float4 pp[MH][HC][Q8_CPS]; float ip = 0.0f, eps = 0.0f;
     float* rout = nullptr;
     if (owner) rout = m.a[tk].R_out;
 #pragma unroll
@@ -116,13 +119,14 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_rf_kernel(GrMulti m, const 
         for (int j = 0; j < RPW; ++j) { const int r = warp + j * Q32_WARPS, c = r / Q32_COLS, dd = r - c * Q32_COLS, i = c * N + d0 + dd; rv[j] = R[i]; wn[j] = m.a[0].w_norm[i]; if (ap) bo[j] = B[d0 + dd]; }
     }
     // four values of one token's 256 a thread; the inject values are the first block's
-    static_assert(T * LR / 4 <= Q32_THREADS && PR % 4 == 0);
-    const int qk = t / (LR / 4), qr = (t % (LR / 4)) * 4; const bool mid = qk < T, injb = blockIdx.x == 0 && t >= Q32_THREADS - T && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr);
-    if (mid)
+    static_assert(T * LR / 4 <= MH * Q32_THREADS && PR % 4 == 0);
+    const int qk0 = t / (LR / 4), qr = (t % (LR / 4)) * 4; const bool injb = blockIdx.x == 0 && t >= Q32_THREADS - T && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr);
+#pragma unroll
+    for (int h = 0; h < MH; ++h) if (const int qk = qk0 + h * (Q32_THREADS / (LR / 4)); qk < T)
 #pragma unroll
         for (int c = 0; c < HC; ++c)
 #pragma unroll
-            for (int j = 0; j < Q8_CPS; ++j) pp[c][j] = *(const float4*) (part + ((size_t) qk * Q8_NKC + c * Q8_CPS + j) * PR + qr);
+            for (int j = 0; j < Q8_CPS; ++j) pp[h][c][j] = *(const float4*) (part + ((size_t) qk * Q8_NKC + c * Q8_CPS + j) * PR + qr);
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
 #pragma unroll
@@ -137,13 +141,14 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_rf_kernel(GrMulti m, const 
         if (blockIdx.x == 0) m.a[k].rs[c] = r;
     }
     __syncthreads();
-    if (mid) {
+#pragma unroll
+    for (int h = 0; h < MH; ++h) if (const int qk = qk0 + h * (Q32_THREADS / (LR / 4)); qk < T) {
         float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
-            float4 p = pp[c][0]; const float rr = rsS[qk][c];
+            float4 p = pp[h][c][0]; const float rr = rsS[qk][c];
 #pragma unroll
-            for (int j = 1; j < Q8_CPS; ++j) { p.x += pp[c][j].x; p.y += pp[c][j].y; p.z += pp[c][j].z; p.w += pp[c][j].w; }
+            for (int j = 1; j < Q8_CPS; ++j) { p.x += pp[h][c][j].x; p.y += pp[h][c][j].y; p.z += pp[h][c][j].z; p.w += pp[h][c][j].w; }
             s.x = fmaf(rr, p.x, s.x); s.y = fmaf(rr, p.y, s.y); s.z = fmaf(rr, p.z, s.z); s.w = fmaf(rr, p.w, s.w);
         }
         s.x *= 1.0f / HC; s.y *= 1.0f / HC; s.z *= 1.0f / HC; s.w *= 1.0f / HC;

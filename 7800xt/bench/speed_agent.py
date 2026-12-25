@@ -50,7 +50,7 @@ def ask(p,th,seed,n=None):
     return json.load(urllib.request.urlopen(r,timeout=400))
 for arm in sys.argv[1:]:
     name,env=(arm.split(':',1)+[''])[:2]; e=dict(x.split('=',1) for x in env.split(',') if x)
-    wrap=e.pop('WRAP','none'); TEMP=float(e.pop('TEMP','0.6')); LEN=int(e.pop('LEN','400')); HIST=history(int(e.pop('CTX','0')))
+    wrap=e.pop('WRAP','none'); TEMP=float(e.pop('TEMP','0.6')); LEN=int(e.pop('LEN','400')); SEED=int(e.pop('SEED','7')); HIST=history(int(e.pop('CTX','0')))
     with socket.socket() as s:
         if s.connect_ex(('127.0.0.1',8080))==0: sys.exit('port 8080 in use: live server running, stopping')
     c=json.loads(json.dumps(base)); c['port']=PORT; c['log']=str(D/f'{name}.engine.log'); 
@@ -72,7 +72,7 @@ for arm in sys.argv[1:]:
             time.sleep(1)
         ask(S['write'][0][0],0,1,200); out={}; o=f'{name:12s}'; N=M=0
         for k,ps in S.items():
-            rs=[ask(p,th,7+i) for i,(p,th) in enumerate(ps)]; ts=[r['timings'] for r in rs]
+            rs=[ask(p,th,SEED+i) for i,(p,th) in enumerate(ps)]; ts=[r['timings'] for r in rs]
             n=sum(t['predicted_n'] for t in ts); ms=sum(t['predicted_ms'] for t in ts); N+=n; M+=ms
             out[k]=dict(tps=1000*n/ms,n=n,text=[r['choices'][0]['message'] for r in rs]); o+=f' {k} {1000*n/ms:5.0f}'
         w=v=g=cp=d=TT=K=0
