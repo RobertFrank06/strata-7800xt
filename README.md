@@ -67,7 +67,7 @@ It answers on `127.0.0.1:8080`; `HOST=0.0.0.0` opens it to other machines.
 
 ### Fast compaction in Pi
 
-Pi sends the old chat again as new text when it compacts. This extension asks for the summary inside the chat the engine already holds. It only acts on a model served from this machine, and leaves the job to Pi whenever something does not fit.
+Pi sends the old chat again as new text when it compacts. This extension asks for the summary inside the chat the engine already holds. Right after it, the engine reads the shortened chat ahead while you type. It only acts on a model served from this machine, and leaves the job to Pi whenever something does not fit.
 
 ```bash
 mkdir -p ~/.pi/agent/extensions && cp 7800xt/pi/fast-compaction.ts ~/.pi/agent/extensions/

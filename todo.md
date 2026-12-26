@@ -10,7 +10,7 @@ Gains are estimates until the item says "measured". Everything already tried is 
 
 Done and live: saved chats, instruction reuse in new chats, fast compaction (`7800xt/experiments/README.md`, end).
 
-- [ ] The first answer after a compaction reads 12K to 40K kept tokens again (3 to 5 s).
+- [x] The first answer after a compaction: read ahead while the user types (5.7 -> 0.2 s, live 2026-12-26). In the middle of a task the wait stays.
 - [ ] Changing the thinking level reads the whole chat again: the level is the first line of the prompt.
 - [ ] Engine start: 6.5 s, 14 s the first time after a boot.
 - [ ] Speed in long chats, and a test over several hours.
