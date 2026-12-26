@@ -6,15 +6,24 @@ Based on Strata 0.2.41 (commit `b931c306`). Strata's own README is [README.upstr
 
 ## Speed
 
-RX 7800 XT, i5-14600KF, 64 GB RAM, Linux, ROCm 10.2. Same model file, 8-bit KV, 256K context available, 1,536 MiB of VRAM kept free. Measured 2026-12-24, average tokens per second:
+RX 7800 XT, i5-14600KF, 64 GB RAM, Linux, ROCm 10.2. Same model file, 8-bit KV, 256K context available.
 
-| Test | Strata 0.2.33 (MTP) | strata-7800xt | Gain |
-| --- | --- | --- | --- |
-| Coding agent (edits, file writes, debugging, summary) | 141 (147, 134) | **196** (185 to 204, 5 runs) | +39% |
-| Mixed (code, edits, maths, thinking, chat) | 122 (122, 122) | **167** (167, 167) | +37% |
+| Test | Strata 0.2.33 (MTP) | strata-7800xt |
+| --- | --- | --- |
+| Coding agent work, average tokens per second | 141 (2 runs, 2026-12-24) | **304** (304.3 ± 2.2, 8 runs, 2026-12-25) |
 
-By kind of text: file edits 231-251, file writes 186-215, code 196-199, thinking 204-205, chat 112-113.
-Answer check: 96 of 96 questions and 3 of 3 long-prompt lookups right with both engines. It is a small test, not a full benchmark.
+The two numbers are from different days and slightly different test mixes, so read the gain as "about twice", not as an exact factor.
+Answer check of that set: 286 of 288 questions and 9 of 9 long-prompt lookups right. It is a small test, not a full benchmark.
+
+Waiting times (2026-12-26, one or two runs each):
+
+| Wait | Before | Now |
+| --- | --- | --- |
+| First word in a new chat with the same 12.5K tokens of instructions and tools | 2.9 s | **0.1 s** |
+| First word in a 124K-token chat after the engine was restarted | 29 s | **1.1 s** |
+| Compaction of an 87K-token chat in Pi | 23 s | **5.4 s** |
+
+Not tested: many hours of use without a restart.
 
 ## What is different
 
@@ -23,6 +32,10 @@ Answer check: 96 of 96 questions and 3 of 3 long-prompt lookups right with both 
 - **Faster 8-token kernels** in `rdna_mmvq.cu`, from [nicejunjie/Strata-rdna3](https://github.com/nicejunjie/Strata-rdna3) `9c0811ee` (MIT).
 - **`STRATA_XTX_Q4=1`** (set in the run config) turns on Strata's Qwen4 paths for the RX 7900 XTX; here they also accept the RX 7800 XT. About 4% on agent work.
 - **`STRATA_ADAPT_MID=1`** (set in the run config) swaps experts in and out of VRAM more often. Strata has it on for NVIDIA and off for AMD, where it lost on a 7900 XT with another model. Here it takes 4.5% off the step time (18.5 against 19.35 ms at equal draft length, 5 runs each).
+- **Chats survive a restart** (`--conversation-spill-persist --conversation-spill-idle-s 0`): they are written to the SSD when the engine stops, at most a quarter of the free disk space and never over 32 GiB, oldest out first. After a crash the last changes are missing and that chat is read again. The files hold your chats unencrypted, in `conversation-spill` in the data folder.
+- **New chats reuse the instructions**: the checkpoint now sits behind all opening system turns, not behind the first one (`generate.cpp`).
+- **Fast compaction for [Pi](https://github.com/earendil-works/pi)**: [7800xt/pi/fast-compaction.ts](7800xt/pi/fast-compaction.ts), see below.
+- **Our own launcher for GPU jobs** (`7800xt/pm4`), and 16-token windows when text is copied. All switches of the current set are in `7800xt/qwen4-35b-a3b.json.in`; what each one brought is in the [experiments](7800xt/experiments/README.md).
 - **`draft_args`** in the run config sets the drafter's options directly. The stock server drops DFlash2 for Qwen4 on this card.
 - **Fix** for negative q4_0 scales in the matrix-core prompt attention (`qsa_prompt_attn.cu`), and a hipBLASLt tuning table for gfx1101.
 - Exact 7 and 8 token kernels in `native_bf16.cu` and one shared norm read in `fused_gr.cu`. Neither gave a measurable gain.
@@ -33,6 +46,10 @@ Ideas that did not help are in [7800xt/experiments](7800xt/experiments/README.md
 
 ```bash
 7800xt/build.sh
+```
+
+```bash
+7800xt/pm4/build.sh
 ```
 
 The server needs a Python environment in `terminal/.venv` with `terminal/requirements.txt`, the model files, and Strata's pack for the model (see the paths in `7800xt/qwen4-35b-a3b.json.in`).
@@ -48,9 +65,17 @@ MODELS=/path/to/models DATA=/path/to/strata-data 7800xt/start.sh
 
 It answers on `127.0.0.1:8080`; `HOST=0.0.0.0` opens it to other machines.
 
+### Fast compaction in Pi
+
+Pi sends the old chat again as new text when it compacts. This extension asks for the summary inside the chat the engine already holds. It only acts on a model served from this machine, and leaves the job to Pi whenever something does not fit.
+
+```bash
+mkdir -p ~/.pi/agent/extensions && cp 7800xt/pi/fast-compaction.ts ~/.pi/agent/extensions/
+```
+
 ## Tests
 
-`7800xt/bench/speed_agent.py NAME:`, `speed_mixed.py NAME:` and `quality.py NAME:` each start the engine on port 8097, run about a minute and stop it.
+`7800xt/bench/speed_agent.py NAME:`, `speed_mixed.py NAME:` and `quality.py NAME:` each start the engine on port 8097, run about a minute and stop it. `mix.py` is the test behind the 304, `restart_wait.py` and `compact_wait.py` are behind the waiting times.
 
 ## Credits and licences
 

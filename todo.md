@@ -6,6 +6,16 @@ One round is about 14.6 ms checking + 1.5 ms drafting, and keeps about 4.5 token
 
 Gains are estimates until the item says "measured". Everything already tried is in `7800xt/experiments/README.md`.
 
+## Next (2026-12-26): waiting first, then speed
+
+Done and live: saved chats, instruction reuse in new chats, fast compaction (`7800xt/experiments/README.md`, end).
+
+- [ ] The first answer after a compaction reads 12K to 40K kept tokens again (3 to 5 s).
+- [ ] Changing the thinking level reads the whole chat again: the level is the first line of the prompt.
+- [ ] Engine start: 6.5 s, 14 s the first time after a boot.
+- [ ] Speed in long chats, and a test over several hours.
+- [ ] `gr_down_rv` / `gr_up_rf`: 2.1 ms a round at a quarter of the memory speed.
+
 ## Honest estimate (08:50)
 
 A second look at every estimate below: together about **0.6 ms (0.4-0.9)**, not 1.6-3.3. That means **about 285-292 tok/s**; 300 needs about 1.2 ms. Calculated, not measured. Freed video memory is about 276 MiB, not 580. Order: `shared`, `sums`, `arena`, then `pm4`.
@@ -37,6 +47,16 @@ Stopped to free the card (copies kept in `lab-workers`): `publish` (clashes with
 **12:35:** `STRATA_Q8_RV=1` gives -0.12 ms a round after all (README, end). Quality repeats: `lab-workers/q28.txt`, `q29.txt`. The routing published beside the experts (`STRATA_ROUTE_SPLIT=1`) now works with `STRATA_SH_MAIN`: copy `lab-workers/split`, test `q30.sh`.
 
 **Goal met 2026-12-25: 304 tok/s average (8 runs), settings at the end of `7800xt/experiments/README.md`. Live since that evening.**
+
+## Idle-time finder, 2026-12-25 night (`lab-workers/idle`, commit 862bb9f, `STRATA_PM4_TIMES`, `7800xt/bench/idle.py`, not merged)
+
+Average round 15.53 ms = 14.40 work + 0.54 waiting for the CPU + 0.58 idle (tool cost 0.55 ms, included). 1,312 jobs a round. So gaps are small; the time is lost inside the jobs.
+
+- [ ] **NEXT: hyper-connection "down" and "up"** (`gr_down_rv_kernel`, `gr_up_rf_kernel`): 2.15 ms a round for 356 MB = 166 GB/s, where a plain read of 2.23 MB takes about 6.4 us (they take 11.0 and 15.5). At most 1.1 ms a round. Fitting more blocks at once did not help (`STRATA_VGPR_CAP`), so look at the arithmetic and the wait for data.
+- [x] `route_publish_plan_256x8`: `STRATA_ROUTE_FAST=15`, about 0.06 ms a round.
+- [-] Waiting for the CPU's experts: 0.54 ms (estimated); held up by RAM speed (about 70 GB/s), reading ahead gave nothing.
+
+Correction: "VRAM hits" in the timing line counts token-expert pairs, not different experts, so a limit worked out from 7.5 experts a token (410 tok/s) was too low.
 
 ## Research round, 13:30 (7 read-only agents; estimates unless marked measured)
 
@@ -128,7 +148,7 @@ Checked and not worth it: a second candidate, leftover guesses after a rejection
 - [ ] **Close other programs that use the card** (gnome-shell 388 MiB, Claude desktop 132 MiB): up to about 0.28 ms.
 - [ ] **CPU power cap**: 50 W, set on purpose because the CPU was unstable. More would give maybe 2 %, but may bring crashes or wrong results. Not recommended before `cpucheck` has reported.
 - [ ] **Card power limit 236 -> 244 W**: perhaps 0.5-1 %.
-- [ ] **Put the lab changes into the live engine**: after the correctness item above.
+- [x] **Put the lab changes into the live engine**: done 2026-12-25 (304 tok/s set) and 2026-12-26 (waiting times).
 
 ## Not worth it (checked)
 

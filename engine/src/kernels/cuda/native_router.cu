@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "rv_lane.hpp"
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
@@ -264,6 +265,9 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
 // route_topk_logits<256, 8>, doorbell_publish_res_kernel and resident_hits_plan_kernel in one launch (n_tok <= 16).  The same
 // ids, weights, plan and doorbell bits.  The doorbell rings before the plan is written: the host reads only x_out / ids_out.
 constexpr int RP_MAX = 128;
+// F (STRATA_ROUTE_FAST): 1 lanes swapped by DPP, 2 the doorbell's old value fetched by an idle wave during the top-k and no wait behind the ring,
+// 4 only the rows of tokens with an expert out of VRAM are copied to the host (it reads no others), 8 equal experts found a token at a time.
+template <int F>
 __launch_bounds__(1024, 1)
 __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int32_t* __restrict__ ids_, float* __restrict__ weights_,
                                          int n_tok, const float* __restrict__ x, int nx, const int32_t* __restrict__ res,
@@ -272,11 +276,16 @@ __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int3
                                          long long capx) {
     constexpr int NE = 256, K = 8, V = NE / 32, NW = RP_MAX / 32;
     __shared__ int32_t s_e[RP_MAX];
-    __shared__ int32_t s_ids[RP_MAX];
+    __shared__ __align__(16) int32_t s_ids[RP_MAX];
     __shared__ int32_t s_excl[RP_MAX];
     __shared__ int32_t s_wsum[NW];
+    __shared__ uint32_t s_need;
+    constexpr int RINGER = (F & 2) ? 992 : 0;   // n_tok <= 16: the last wave has no token
     const int tid = (int) threadIdx.x, lane = tid & 31, tk = tid >> 5;
     const int n = n_tok * K;
+    uint32_t rung = 0;
+    if constexpr ((F & 2) != 0) { if (tid == RINGER) rung = *(volatile uint32_t*) seq; }
+    if constexpr ((F & 4) != 0) { if (tid == RP_MAX) s_need = 0; }
     if (tk < n_tok) {   // route_topk_logits, one warp per token
         const float* logits = logits_ + (size_t) tk * NE;
         float values[V];
@@ -295,11 +304,14 @@ __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int3
             for (int i = 1; i < V; ++i) {
                 if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
             }
+            if constexpr ((F & 1) != 0) rvlane::arg_max(best, expert);
+            else {
 #pragma unroll
             for (int mask = 16; mask; mask >>= 1) {
                 const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
                 const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
                 if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            }
             }
             if (rank == 0) top0_logit = best;
             if ((expert & 31) == lane) {
@@ -314,8 +326,11 @@ __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int3
         }
         const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
         float selected_sum = w_raw;
+        if constexpr ((F & 1) != 0) selected_sum = rvlane::sum(selected_sum);
+        else {
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+        }
         selected_sum = max(selected_sum, 6.103515625e-5f);
         if (lane < K) weights_[tk * K + lane] = w_raw / selected_sum;
     }
@@ -328,6 +343,20 @@ __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int3
         ids_out[tid] = eid;
     }
     if (tid < RP_MAX) s_ids[tid] = slot >= 0 ? eid : -1;
+    if constexpr ((F & 4) != 0) {
+        if (tid < n && slot < 0) atomicOr(&s_need, 1u << (tid / K));
+        __syncthreads();
+        const uint32_t need = s_need;
+        if (need) {
+            const int row = nx / n_tok;
+            for (int t = 0; t < n_tok; ++t)
+                if ((need >> t) & 1u)
+                    for (int i = tid; i < row; i += blockDim.x) x_out[(size_t) t * row + i] = x[(size_t) t * row + i];
+            __threadfence_system();
+        } else if (tid < n) {
+            __threadfence_system();
+        }
+    } else
     if (__syncthreads_or(tid < n && slot < 0)) {
         for (int i = tid; i < nx; i += blockDim.x) x_out[i] = x[i];
         __threadfence_system();
@@ -335,13 +364,39 @@ __global__ void route_publish_plan_256x8(const float* __restrict__ logits_, int3
         __threadfence_system();
     }
     __syncthreads();
-    if (tid == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-        __threadfence_system();
+    if (tid == RINGER) {
+        if constexpr ((F & 2) != 0) {
+            *(volatile uint32_t*) seq = rung + 1u;
+        } else {
+            *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+            __threadfence_system();
+        }
     }
 
     const bool hit = tid < n && slot >= 0;   // resident_hits_plan_kernel
     int first_j = tid, rank_in_group = 0, count_same = 0;
+    if constexpr ((F & 8) != 0) {
+        if (tid < n) {
+            uint32_t same[NW] = {};   // bit j: entry j has this entry's expert
+            for (int t = 0; t < n_tok; ++t) {
+                const int4 a = *(const int4*) (s_ids + t * K), b = *(const int4*) (s_ids + t * K + 4);
+                const uint32_t m = (uint32_t) (a.x == eid) | (uint32_t) (a.y == eid) << 1 | (uint32_t) (a.z == eid) << 2 | (uint32_t) (a.w == eid) << 3 |
+                                   (uint32_t) (b.x == eid) << 4 | (uint32_t) (b.y == eid) << 5 | (uint32_t) (b.z == eid) << 6 | (uint32_t) (b.w == eid) << 7;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) same[w] |= (t >> 2) == w ? m << (8 * (t & 3)) : 0u;
+            }
+            if (hit) {
+                first_j = -1;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    if (first_j < 0 && same[w]) first_j = 32 * w + __ffs((int) same[w]) - 1;
+                    count_same += __popc(same[w]);
+                    const uint32_t below = w < tk ? 0xffffffffu : w == tk ? (1u << lane) - 1u : 0u;
+                    rank_in_group += __popc(same[w] & below);
+                }
+            }
+        }
+    } else
     if (hit) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
@@ -458,8 +513,36 @@ bool native_route_publish_plan(const float* logits, int32_t* ids, float* weights
 #if defined(__HIPCC__)
     static const bool on = [] { const char* e = std::getenv("STRATA_ROUTE_PUB"); return e == nullptr || e[0] != '0'; }();
     if (!on || n_tok < 1 || n_tok > RP_MAX / 8 || res_layer == nullptr) return false;
-    route_publish_plan_256x8<<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+    static const int fast = [] { const char* e = std::getenv("STRATA_ROUTE_FAST"); return e ? std::atoi(e) & 15 : 0; }();
+    switch (fast) {
+    case 1:
+        route_publish_plan_256x8<1><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    case 2:
+        route_publish_plan_256x8<2><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    case 4:
+        route_publish_plan_256x8<4><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    case 3:
+        route_publish_plan_256x8<3><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    case 7:
+        route_publish_plan_256x8<7><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    case 15:
+        route_publish_plan_256x8<15><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+        break;
+    default:
+        route_publish_plan_256x8<0><<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, x, nx, res_layer, x_out, ids_out, d_seq, cache_base, slot_off, blob, plan, capx);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
     return true;

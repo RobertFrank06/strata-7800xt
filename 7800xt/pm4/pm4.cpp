@@ -5,12 +5,18 @@
 //   STRATA_PM4_MIN_RUN  shortest run that is converted (4)       STRATA_PM4_MAX_RUN  longest run in one buffer (512)
 // A job of one thread whose first argument is OVERLAP is a mark, not work (engine: pm4_overlap): it is left out, and the job after it starts without waiting
 // for the one before.  Without this library the mark runs as an empty job and the order stays strict.
+//   STRATA_PM4_TIMES=<file>  (off when unset) the card's clock before and after every converted job, written to <file>.<pid> with the kernels' names
+//                        in <file>.<pid>.kern; read by bench/idle.py.  STRATA_PM4_TIMES_MAX: records kept (4194304), later jobs are not timed.
 //   STRATA_PM4_LIMIT    stop after this many converted jobs (0: never)     STRATA_PM4_STATS=1  counts at exit
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 #include <hsa/hsa_api_trace.h>
 #include <hsa/hsa_ven_amd_loader.h>
 #include <atomic>
+#include <cxxabi.h>
+#include <string>
+#include <thread>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,11 +47,90 @@ const Kern& kern(uint64_t obj) {
     return kerns.emplace(obj, k).first->second;
 }
 
+// Job times (STRATA_PM4_TIMES).  One record per job or other packet, in the order they were handed over.
+enum : uint16_t { F_AQL = 1, F_DRAIN = 2, F_LIGHT = 4, F_FULL = 8, F_OVER = 16, F_NOBAR = 32, F_PACKET = 64, F_SIGNAL = 128 };   // F_PACKET: not a dispatch
+struct Rec { uint64_t host, kobj; uint32_t ib, gx, gy, gz; uint16_t wx, wy, wz, flags; uint32_t lds; uint16_t queue, ready; };
+static_assert(sizeof(Rec) == 48);
+struct Times {
+    Rec* rec = nullptr; volatile uint64_t* ts = nullptr; size_t cap = 0; std::atomic<size_t> n{0}; std::atomic<uint32_t> ibs{0}, queues{0};
+    FILE* out = nullptr; FILE* names = nullptr; size_t done = 0; std::mutex mu; std::unordered_map<uint64_t, bool> known;
+    std::vector<hsa_executable_t> exes; std::mutex exe_mu; hsa_agent_t gpu{};
+    uint32_t* marks = nullptr; std::atomic<uint32_t> mark{0};
+}* tim = nullptr;
+uint64_t now() { uint64_t t = 0; core.hsa_system_get_info_fn(HSA_SYSTEM_INFO_TIMESTAMP, &t); return t; }
+// The index of a new record, or SIZE_MAX when the table is full.
+size_t record(uint16_t queue, const void* pkt, uint32_t ib, uint16_t flags) {
+    const size_t i = tim->n.fetch_add(1); if (i >= tim->cap) return SIZE_MAX;
+    Rec& r = tim->rec[i]; const auto& a = *(const hsa_kernel_dispatch_packet_t*) pkt;
+    r = Rec{}; r.host = now(); r.ib = ib; r.queue = queue; r.flags = flags;
+    if ((a.header & 0xff) == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+        r.kobj = a.kernel_object; r.gx = a.grid_size_x; r.gy = a.grid_size_y; r.gz = a.grid_size_z; r.wx = a.workgroup_size_x; r.wy = a.workgroup_size_y; r.wz = a.workgroup_size_z; r.lds = a.group_segment_size;
+        if (a.completion_signal.handle) r.flags |= F_SIGNAL;
+    } else {
+        r.flags |= F_PACKET; const uint32_t ty = a.header & 0xff; const auto& b = *(const hsa_barrier_and_packet_t*) pkt;   // F_SIGNAL: a barrier that waits for signals
+        if (ty == HSA_PACKET_TYPE_BARRIER_AND || ty == HSA_PACKET_TYPE_BARRIER_OR) for (auto x : b.dep_signal) if (x.handle) r.flags |= F_SIGNAL;
+    }
+    __atomic_store_n(&r.ready, 1, __ATOMIC_RELEASE); return i;
+}
+void clocks(const char* tag) {   // the card's and the host's clock read together
+    struct { uint64_t gpu, cpu, sys, freq; } c{};
+    if (tim->gpu.handle && core.hsa_agent_get_info_fn(tim->gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_CLOCK_COUNTERS, &c) == HSA_STATUS_SUCCESS)
+        fprintf(tim->names, "C %s %lu %lu %lu\n", tag, c.gpu, c.sys, c.freq);
+}
+void kernel_names() {
+    std::lock_guard<std::mutex> g(tim->exe_mu);
+    for (auto e : tim->exes) core.hsa_executable_iterate_symbols_fn(e, [](hsa_executable_t, hsa_executable_symbol_t s, void*) {
+        uint64_t obj = 0; hsa_symbol_kind_t kind{}; uint32_t len = 0;
+        core.hsa_executable_symbol_get_info_fn(s, HSA_EXECUTABLE_SYMBOL_INFO_TYPE, &kind); if (kind != HSA_SYMBOL_KIND_KERNEL) return HSA_STATUS_SUCCESS;
+        core.hsa_executable_symbol_get_info_fn(s, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &obj);
+        auto it = tim->known.find(obj); if (it == tim->known.end() || it->second) return HSA_STATUS_SUCCESS;
+        core.hsa_executable_symbol_get_info_fn(s, HSA_EXECUTABLE_SYMBOL_INFO_NAME_LENGTH, &len); std::string n(len, 0);
+        core.hsa_executable_symbol_get_info_fn(s, HSA_EXECUTABLE_SYMBOL_INFO_NAME, &n[0]);
+        if (n.size() > 3 && !n.compare(n.size() - 3, 3, ".kd")) n.resize(n.size() - 3);
+        int st = 0; char* d = abi::__cxa_demangle(n.c_str(), nullptr, nullptr, &st);
+        fprintf(tim->names, "K %lu %s\n", obj, st ? n.c_str() : d); free(d); it->second = true; return HSA_STATUS_SUCCESS;
+    }, nullptr);
+}
+// Writes the records whose end time has arrived, in order.  all: the rest too.
+void flush(bool all) {
+    std::lock_guard<std::mutex> g(tim->mu); if (!tim->out) return;
+    const size_t n = std::min(tim->n.load(), tim->cap); bool fresh = false;
+    for (; tim->done < n; ++tim->done) {
+        const size_t i = tim->done; Rec& r = tim->rec[i];
+        if (!__atomic_load_n(&r.ready, __ATOMIC_ACQUIRE)) break;
+        const uint64_t t[2] = {tim->ts[2 * i], tim->ts[2 * i + 1]};
+        if (!(r.flags & F_PACKET) && (!t[0] || !t[1]) && !all) break;
+        if (r.kobj && tim->known.emplace(r.kobj, false).second) fresh = true;
+        fwrite(&r, sizeof r, 1, tim->out); fwrite(t, sizeof t, 1, tim->out);
+    }
+    if (fresh) kernel_names();
+    clocks("run"); fflush(tim->out); fflush(tim->names);
+}
+decltype(hsa_executable_freeze)* real_freeze = nullptr;
+hsa_status_t freeze(hsa_executable_t e, const char* o) {
+    const hsa_status_t r = real_freeze(e, o); if (r == HSA_STATUS_SUCCESS) { std::lock_guard<std::mutex> g(tim->exe_mu); tim->exes.push_back(e); } return r;
+}
+constexpr uint32_t MARKS = 1 << 16;   // 32-byte indirect buffers around AQL jobs, used in a circle
+// Called once, when the first queue of the card is taken over.
+void times_open(hsa_agent_t agent, hsa_amd_memory_pool_t pool) {
+    static std::once_flag once; std::call_once(once, [&] {
+        const std::string path = std::string(getenv("STRATA_PM4_TIMES")) + "." + std::to_string(getpid()); void* ts = nullptr;
+        tim->cap = std::max(1l, env("STRATA_PM4_TIMES_MAX", 1 << 22)); tim->gpu = agent;
+        if (amd.hsa_amd_memory_pool_allocate_fn(pool, tim->cap * 16, 0, &ts) != HSA_STATUS_SUCCESS || amd.hsa_amd_agents_allow_access_fn(1, &agent, nullptr, ts) != HSA_STATUS_SUCCESS) { fprintf(stderr, "strata pm4: no memory for times\n"); tim->cap = 0; return; }
+        memset(ts, 0, tim->cap * 16); tim->ts = (volatile uint64_t*) ts; tim->rec = (Rec*) calloc(tim->cap, sizeof(Rec));
+        tim->out = fopen(path.c_str(), "wb"); tim->names = fopen((path + ".kern").c_str(), "w");
+        if (!tim->rec || !tim->out || !tim->names) { fprintf(stderr, "strata pm4: cannot write %s\n", path.c_str()); tim->cap = 0; tim->out = nullptr; return; }
+        if (amd.hsa_amd_memory_pool_allocate_fn(pool, (size_t) MARKS * 32, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void**) &tim->marks) != HSA_STATUS_SUCCESS || amd.hsa_amd_agents_allow_access_fn(1, &agent, nullptr, tim->marks) != HSA_STATUS_SUCCESS) { tim->marks = nullptr; fprintf(stderr, "strata pm4: AQL jobs are not timed\n"); }
+        clocks("open"); std::thread([] { for (;;) { usleep(100000); flush(false); } }).detach(); atexit([] { flush(true); });
+        fprintf(stderr, "strata pm4: job times to %s (%lu records)\n", path.c_str(), tim->cap);
+    });
+}
+
 constexpr uint32_t CHUNKS = 16, CHUNK_DW = 1 << 17;   // 512 KiB each
 struct Queue {
     uint32_t* mem = nullptr; hsa_signal_t busy[CHUNKS]{}; bool used[CHUNKS]{}; uint32_t chunk = 0, at = 0; std::mutex mu;
     std::vector<hsa_kernel_dispatch_packet_t> out;
-    long reg[0x300];
+    long reg[0x300]; uint16_t id = 0;
 };
 struct Vendor { uint16_t header, ven; uint32_t jump[4], remain, res[8]; hsa_signal_t signal; }; static_assert(sizeof(Vendor) == 64);
 constexpr uint64_t OVERLAP = 0x31564F3447505453ull;
@@ -56,6 +141,7 @@ bool is_mark(const hsa_kernel_dispatch_packet_t& d) {
     auto it = seen.find(d.kernel_object); if (it == seen.end()) it = seen.emplace(d.kernel_object, *(const volatile uint64_t*) d.kernarg_address == OVERLAP).first;
     return it->second;
 }
+constexpr uint32_t STAMP_DW = 14;   // the two time stamps of a timed job
 constexpr uint32_t JOB_DW = 64;   // the most one job writes, with its 16-dword packet copy
 constexpr uint32_t LIGHT = 0x380, FULL = 0xC3B0;   // GCR_CNTL: L0 / L1 / scalar invalidate; the same and L2 written back and invalidated (RADV's value)
 
@@ -70,6 +156,17 @@ struct Writer {
     void drain() { *p++ = 0xC0004600; *p++ = 0x407; }   // CS_PARTIAL_FLUSH
     void cache(uint32_t gcr) { for (uint32_t x : {0xC0065800u, 0u, 0xffffffffu, 0xffu, 0u, 0u, 0xAu, gcr}) *p++ = x; }
 };
+// A vendor packet that runs a tiny indirect buffer: one time stamp.  It adds no ordering of its own beyond the barrier bit asked for.
+hsa_kernel_dispatch_packet_t marker(size_t t, bool end, bool barrier) {
+    uint32_t* const ib = tim->marks + (size_t) (tim->mark++ % MARKS) * 8; uint32_t n = 0; const uint64_t va = (uint64_t) (tim->ts + 2 * t + end);
+    if (end) for (uint32_t x : {0xC0064900u, 0x28u | (5u << 8), 3u << 29, (uint32_t) va, (uint32_t) (va >> 32), 0u, 0u, 0u}) ib[n++] = x;
+    else for (uint32_t x : {0xC0044000u, 9u | (5u << 8) | (1u << 16), 0u, 0u, (uint32_t) va, (uint32_t) (va >> 32)}) ib[n++] = x;
+    Vendor v{}; const uint64_t at = (uint64_t) ib;
+    v.header = (HSA_PACKET_TYPE_VENDOR_SPECIFIC << HSA_PACKET_HEADER_TYPE) | (barrier << HSA_PACKET_HEADER_BARRIER);
+    v.ven = 1; v.jump[0] = 0xC0023F00; v.jump[1] = (uint32_t) at & ~3u; v.jump[2] = (at >> 32) & 0xffff; v.jump[3] = n | (1u << 23); v.remain = 0xA;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hsa_kernel_dispatch_packet_t o; memcpy(&o, &v, 64); return o;
+}
 inline uint32_t acq(uint16_t h) { return (h >> HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) & 3; }
 inline uint32_t rel(uint16_t h) { return (h >> HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE) & 3; }
 
@@ -90,17 +187,18 @@ bool convertible(const hsa_kernel_dispatch_packet_t& d) {
 }
 
 void convert(Queue& q, const hsa_kernel_dispatch_packet_t* d, uint32_t n) {
-    const uint32_t need = n * JOB_DW + 64; hsa_signal_t sig{0};
+    const uint32_t job_dw = tim ? JOB_DW + STAMP_DW + 2 : JOB_DW;
+    const uint32_t need = n * job_dw + 64; hsa_signal_t sig{0};
     if (q.at + need > CHUNK_DW) {   // the next piece of the ring; wait until the card has left it
         q.chunk = (q.chunk + 1) % CHUNKS; q.at = 0;
         if (q.used[q.chunk]) { n_wait++; while (core.hsa_signal_wait_scacquire_fn(q.busy[q.chunk], HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX, HSA_WAIT_STATE_BLOCKED) >= 1) {} }
         q.used[q.chunk] = false;
     }
-    if (q.at + 2 * (max_run * JOB_DW + 64) > CHUNK_DW) { sig = q.busy[q.chunk]; core.hsa_signal_store_relaxed_fn(sig, 1); q.used[q.chunk] = true; }   // the last buffer of this piece
-    uint32_t* const ib = q.mem + (size_t) q.chunk * CHUNK_DW + q.at; uint32_t* const end = ib + n * JOB_DW + 64;
+    if (q.at + 2 * (max_run * job_dw + 64) > CHUNK_DW) { sig = q.busy[q.chunk]; core.hsa_signal_store_relaxed_fn(sig, 1); q.used[q.chunk] = true; }   // the last buffer of this piece
+    uint32_t* const ib = q.mem + (size_t) q.chunk * CHUNK_DW + q.at; uint32_t* const end = ib + n * job_dw + 64;
     for (long& r : q.reg) r = -1;
     Writer w{q, ib}; uint32_t* tail = end; bool sys = false; uint32_t a_max = 1, r_max = 1; const hsa_signal_t own = d[n - 1].completion_signal;
-    bool over = false, first = true;
+    bool over = false, first = true; const uint32_t ib_no = tim ? ++tim->ibs : 0;
     for (uint32_t i = 0; i < n; ++i) {
         const auto& a = d[i];
         if (is_mark(a)) {   // its own fences still count: they move to the next job, which then may not overlap
@@ -112,7 +210,7 @@ void convert(Queue& q, const hsa_kernel_dispatch_packet_t* d, uint32_t n) {
         const bool drain = bar && !first; uint32_t gcr = 0;   // (the vendor packet's barrier bit covers the first)
         a_max = std::max(a_max, acq(a.header)); r_max = std::max(r_max, rel(a.header));
         if (acq(a.header) == 2 || (sys && bar)) { gcr = FULL; if (bar) sys = false; } else if ((acq(a.header) == 1 && !over) || first) gcr = LIGHT;
-        first = over = false;
+        const bool overlapped = over; first = over = false;
         auto sync = [&] { if (drain) w.drain(); if (gcr) w.cache(gcr); };
         if (!regs_first) sync();
         w.sh(0x20C, {(uint32_t) (k.pc >> 8), (uint32_t) (k.pc >> 40)});
@@ -125,7 +223,17 @@ void convert(Queue& q, const hsa_kernel_dispatch_packet_t* d, uint32_t n) {
             if (k.prop & 8) w.sh(0x240, {(uint32_t) dp, (uint32_t) (dp >> 32), (uint32_t) ka, (uint32_t) (ka >> 32)}); else w.sh(0x240, {(uint32_t) dp, (uint32_t) (dp >> 32)});
         } else if (k.prop & 8) w.sh(0x240, {(uint32_t) ka, (uint32_t) (ka >> 32)});
         if (regs_first) sync();   // the registers were read while the last job still ran; they are latched at the dispatch
+        size_t t = SIZE_MAX;
+        if (tim) t = record(q.id, &a, ib_no, (drain ? F_DRAIN : 0) | (gcr == FULL ? F_FULL : gcr ? F_LIGHT : 0) | (overlapped ? F_OVER : 0) | (a.header >> HSA_PACKET_HEADER_BARRIER & 1 ? 0 : F_NOBAR));
+        if (t != SIZE_MAX) {   // COPY_DATA of the card's clock (64 bits) as the job is launched
+            const uint64_t va = (uint64_t) (tim->ts + 2 * t);
+            for (uint32_t x : {0xC0044000u, 9u | (5u << 8) | (1u << 16), 0u, 0u, (uint32_t) va, (uint32_t) (va >> 32)}) *w.p++ = x;
+        }
         for (uint32_t x : {0xC0031502u, a.grid_size_x / a.workgroup_size_x, a.grid_size_y / a.workgroup_size_y, a.grid_size_z / a.workgroup_size_z, k.prop & 0x400 ? 0x8005u : 0x5u}) *w.p++ = x;
+        if (t != SIZE_MAX) {   // RELEASE_MEM: the clock when this job, and all launched before it, have finished (BOTTOM_OF_PIPE_TS, no cache action)
+            const uint64_t va = (uint64_t) (tim->ts + 2 * t + 1);
+            for (uint32_t x : {0xC0064900u, 0x28u | (5u << 8), 3u << 29, (uint32_t) va, (uint32_t) (va >> 32), 0u, 0u, 0u}) *w.p++ = x;
+        }
         if (rel(a.header) == 2) sys = true;
     }
     w.drain(); if (sys || r_max == 2) w.cache(FULL);   // card scope: the next job's acquire does the rest
@@ -151,7 +259,13 @@ void on_packets(const void* pk, uint64_t n, uint64_t, void* data, hsa_amd_queue_
         while (on && j < n && (long) (j - i) < max_run && convertible(d[j])) { ++j; if (d[j - 1].completion_signal.handle) { w_sig++; break; } }   // a job with a signal ends the run: the buffer's packet carries it
         if ((long) (j - i) >= min_run) { convert(q, d + i, (uint32_t) (j - i)); i = j; continue; }
         w_short += j - i; if (j == i) ++j;
-        for (; i < j; ++i) q.out.push_back(d[i]);
+        for (; i < j; ++i) {
+            size_t t = SIZE_MAX; if (tim && tim->cap) t = record(q.id, d + i, 0, F_AQL);
+            const bool mk = t != SIZE_MAX && tim->marks && (d[i].header & 0xff) == HSA_PACKET_TYPE_KERNEL_DISPATCH;
+            if (mk) q.out.push_back(marker(t, false, d[i].header >> HSA_PACKET_HEADER_BARRIER & 1));
+            q.out.push_back(d[i]);
+            if (mk) q.out.push_back(marker(t, true, false));
+        }
     }
     write(q.out.data(), q.out.size());
 }
@@ -164,7 +278,8 @@ hsa_status_t queue_create(hsa_agent_t agent, uint32_t size, hsa_queue_type32_t t
         if (t == HSA_DEVICE_TYPE_CPU) amd.hsa_amd_agent_iterate_memory_pools_fn(a, [](hsa_amd_memory_pool_t m, void* p) { hsa_amd_segment_t s; uint32_t fl = 0; amd.hsa_amd_memory_pool_get_info_fn(m, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &s);
             if (s == HSA_AMD_SEGMENT_GLOBAL) { amd.hsa_amd_memory_pool_get_info_fn(m, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &fl); if ((fl & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT) && !((Find*) p)->pool.handle) ((Find*) p)->pool = m; } return HSA_STATUS_SUCCESS; }, p);
         return HSA_STATUS_SUCCESS; }, &f);
-    auto* q = new Queue; bool ok = f.pool.handle && amd.hsa_amd_memory_pool_allocate_fn(f.pool, (size_t) CHUNKS * CHUNK_DW * 4, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void**) &q->mem) == HSA_STATUS_SUCCESS && amd.hsa_amd_agents_allow_access_fn(1, &agent, nullptr, q->mem) == HSA_STATUS_SUCCESS;
+    if (tim) times_open(agent, f.pool);
+    auto* q = new Queue; if (tim) q->id = (uint16_t) tim->queues++; bool ok = f.pool.handle && amd.hsa_amd_memory_pool_allocate_fn(f.pool, (size_t) CHUNKS * CHUNK_DW * 4, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void**) &q->mem) == HSA_STATUS_SUCCESS && amd.hsa_amd_agents_allow_access_fn(1, &agent, nullptr, q->mem) == HSA_STATUS_SUCCESS;
     for (auto& s : q->busy) ok = ok && core.hsa_signal_create_fn(1, 0, nullptr, &s) == HSA_STATUS_SUCCESS;
     if (ok && amd.hsa_amd_queue_intercept_create_fn(agent, size, type, cb, data, prv, grp, out) == HSA_STATUS_SUCCESS) {
         if (amd.hsa_amd_queue_intercept_register_fn(*out, on_packets, q) == HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
@@ -202,6 +317,8 @@ extern "C" __attribute__((visibility("default"))) bool OnLoad(HsaApiTable* t, ui
     min_run = std::max(1l, env("STRATA_PM4_MIN_RUN", 4)); max_run = std::min(512l, std::max(min_run, env("STRATA_PM4_MAX_RUN", 512))); limit = env("STRATA_PM4_LIMIT", 0);
     stats = env("STRATA_PM4_STATS", 0) != 0; regs_first = env("STRATA_PM4_REGS_FIRST", 0) != 0; t->core_->hsa_queue_create_fn = queue_create;
     if (amd.hsa_amd_queue_create_fn) t->amd_ext_->hsa_amd_queue_create_fn = queue_create_desc;
-    fprintf(stderr, "strata pm4: native launches on (runs of %ld to %ld)\n", min_run, max_run); if (stats) atexit(report); return true;
+    fprintf(stderr, "strata pm4: native launches on (runs of %ld to %ld)\n", min_run, max_run); if (stats) atexit(report);
+    const char* tp = getenv("STRATA_PM4_TIMES");
+    if (tp && *tp) { tim = new Times; real_freeze = t->core_->hsa_executable_freeze_fn; t->core_->hsa_executable_freeze_fn = freeze; } return true;
 }
 extern "C" __attribute__((visibility("default"))) void OnUnload() {}

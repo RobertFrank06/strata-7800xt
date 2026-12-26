@@ -276,3 +276,22 @@ STRATA_HEAD_SCREEN=1,STRATA_SH_FORK_LATE=0,STRATA_OVERLAP=11,STRATA_PLE_AHEAD=12
 ```
 
 Live since 2026-12-25 with these settings. `libstrata_pm4.new.so` is `pm4.cpp` of this commit built with `pm4/build.sh`; the live engine has it as `libstrata_pm4.so`.
+
+## Parts other models can use, 2026-12-25 night
+
+- `STRATA_PM4_TIMES` + `7800xt/bench/idle.py`: where the card's time goes, job by job, for any model (`7800xt/bench/IDLE.md`).
+- `__shfl_xor_sync` with a fixed distance is now a DPP / permlane move in every kernel (`hip_compat/intrinsics.hpp`; `STRATA_LANE_LDS` at build time: as before). Scores on the fixed text have the same bits.
+- `STRATA_ROUTE_FAST=15`: routing job for 256 experts, 8 used: 13.6 -> 9.6 us alone, 16.3 -> 14.7 us in a round; same bits in 1,500 random cases. Bit 4 copies only the rows the CPU needs, so `STRATA_L3_PF` / `STRATA_LOOKAHEAD` would guess from old rows: leave bit 4 out with those.
+- Both together: round -0.067 ms (6 pairs, usual scatter -0.132..-0.001; these runs scattered more than usual).
+- No gain possible: evicting a job's code from the instruction cache costs nothing noticeable. The CPU's experts run at about 70 GB/s, near what the RAM gives; reading them early was tried before (`STRATA_L3_PF`).
+
+## Waiting for the first word and for compaction, 2026-12-26
+
+From a week of real agent logs: every new chat read 11,500 to 13,000 tokens of instructions and tools (about 4 s); a chat continued after an engine stop was read again from the start (seven times, 99K to 202K tokens, 40 to 72 s with the answer); a compaction read 76K to 84K tokens again.
+
+- `--conversation-spill-persist --conversation-spill-idle-s 0`: chats are written to the SSD when the engine stops and found after the next start. 123.6K tokens: 28.95 -> 1.11 s to the first word. Idle writes are off because each one writes the whole chat (1.8 GB at 124K tokens).
+- Root checkpoint behind all opening system turns (`generate.cpp`): Qwen4's template starts with a turn of its own (effort, tools), and the checkpoint sat behind that one. New chat with the same 12.5K instructions: 2.9 -> 0.10 s, also after a restart.
+- `7800xt/pi/fast-compaction.ts`: Pi extension, the summary is asked for inside the chat the engine already holds, thinking capped at 512 tokens. 86K-token chat: 23.3 -> 5.4 s, 4 of 4 planted facts kept (one run each).
+- Changing the thinking level in a chat still reads everything again: the level is the first line of Qwen4's prompt.
+- Tests: `7800xt/bench/restart_wait.py`, `7800xt/bench/compact_wait.py`.
+- Live since 2026-12-26, together with `STRATA_ROUTE_FAST=15`. Checked there with the real Pi: second new chat 0.12 s, new chat after a restart 0.26 s, automatic compaction of a 26K-token chat 5.0 s with the planted word kept. The answer after a compaction still starts after about 3 to 5 s, because the kept messages are read again. Not tested: the web window (pi-web-ui).

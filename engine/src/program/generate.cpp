@@ -32002,6 +32002,9 @@ int main(int argc, char** argv) {
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
+                        // A template may open with several turns of the system role (Qwen4: the reasoning effort and the tools, then the
+                        // client's own instructions): the shared part ends where another role speaks.
+                        if (ids[0] == o.turn_token && i + 1 < last_turn && ids[(size_t) i + 1] == ids[1]) continue;
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }

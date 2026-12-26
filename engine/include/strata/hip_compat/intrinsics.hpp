@@ -107,9 +107,37 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+// gfx10+, wave32: a swap with a distance known to the compiler is one DPP / permlane move instead of ds_bpermute (a round through the LDS unit); a lane whose
+// partner is not running reads 0, as there.  A lane known to the compiler is read with v_readlane.  STRATA_LANE_LDS keeps ds_bpermute everywhere.
+#if !defined(STRATA_LANE_LDS) && !defined(STRATA_HIP_GFX906) && defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)) && defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ == 32
+#define STRATA_LANE_DPP 1
+#endif
+#ifdef STRATA_LANE_DPP
+template <typename T>
+__device__ __forceinline__ T lane_xor_dpp(T value, int lane_mask) {
+    int v; __builtin_memcpy(&v, &value, 4);
+    switch (lane_mask) {
+    case 1: v = __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false); break;
+    case 2: v = __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false); break;
+    case 4: v = __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false); break;
+    case 8: v = __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false); break;
+    default: v = __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, false); break;
+    }
+    __builtin_memcpy(&value, &v, 4);
+    return value;
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#ifdef STRATA_LANE_DPP
+    if constexpr (sizeof(T) == 4)
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width) && width == 32 &&
+            (lane_mask == 1 || lane_mask == 2 || lane_mask == 4 || lane_mask == 8 || lane_mask == 16))
+            return lane_xor_dpp(value, lane_mask);
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 
