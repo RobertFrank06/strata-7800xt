@@ -117,6 +117,8 @@ class ChatTemplate:
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
+        # 7800xt/pi/chat-front.ts: a tool the client declared in a message is not declared again at the front; its types still count
+        tools = [t for t in tools if not (isinstance(t, dict) and t.get("declared_in_chat"))] or None if tools else tools
         messages = self._as_written(messages)
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
@@ -891,7 +893,8 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
 def declared_parameters(tools, name):
     """The parameter names a request declares for the tool `name` (the OpenAI, Anthropic and Responses tool shapes, a
     Responses namespace included): a set, empty when the tool declares none; None when the request does not declare it."""
-    for t in tools if isinstance(tools, list) else ():
+    later = lambda t: not (isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("declared_in_chat"))
+    for t in sorted(tools, key=later) if isinstance(tools, list) else ():      # a tool declared again in the chat: its last form
         if not isinstance(t, dict):
             continue
         fn = t["function"] if isinstance(t.get("function"), dict) else t
@@ -1063,7 +1066,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if _FAMILY == "qwen4":
         kwargs.update(custom_template_kwargs(ctk))
     kwargs.update(preserve_kwargs(req.get("chat_template_kwargs")))
-    messages = _env_to_user(_late_system_to_user(messages))
+    if not kwargs.get("front_effort"):       # 7800xt/pi/chat-front.ts knows that the model's template takes them (Qwen4)
+        messages = _late_system_to_user(messages)
+    messages = _env_to_user(messages)
     mark_continuation(messages, req)
     return messages, tools, kwargs
 

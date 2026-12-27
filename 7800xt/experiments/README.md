@@ -294,5 +294,415 @@ From a week of real agent logs: every new chat read 11,500 to 13,000 tokens of i
 - `7800xt/pi/fast-compaction.ts`: Pi extension, the summary is asked for inside the chat the engine already holds, thinking capped at 512 tokens. 86K-token chat: 23.3 -> 5.4 s, 4 of 4 planted facts kept (one run each).
 - Changing the thinking level in a chat still reads everything again: the level is the first line of Qwen4's prompt.
 - Tests: `7800xt/bench/restart_wait.py`, `7800xt/bench/compact_wait.py`.
-- Live since 2026-12-26, together with `STRATA_ROUTE_FAST=15`. Checked there with the real Pi: second new chat 0.12 s, new chat after a restart 0.26 s, automatic compaction of a 26K-token chat 5.0 s with the planted word kept. The answer after a compaction still starts after about 3 to 5 s, because the kept messages are read again. Not tested: the web window (pi-web-ui).
+- Live since 2026-12-26, together with `STRATA_ROUTE_FAST=15`. Checked there with the real Pi: second new chat 0.12 s, new chat after a restart 0.26 s, automatic compaction of a 26K-token chat 5.0 s with the planted word kept. The answer after a compaction still starts after about 3 to 5 s, because the kept messages are read again. The web window (pi-web-ui) works too: 28K-token chat compacted in 4.9 s, read ahead in 0.6 s.
 - Reading ahead after a compaction (`fast-compaction.ts`): Pi's own code builds the shortened chat, the extension sends it with one token to write. 86K-token chat, 8 s of typing after it: next answer 5.7 -> 0.2 s; typed at once: 5.7 s as before (one run each). Automatic compaction followed by a pause 0.13 s; a new chat stops the reading (0.38 s to its first word); in the middle of a task it does not run, the next request comes by itself. Live since 2026-12-26.
+
+## Pictures, engine start, compaction: where the time goes, 2026-12-26
+
+- Pictures: the CPU reader with `max_tokens` 300 (our config) shrinks a 1080p screenshot to about 300 tokens. The model then invented both code lines it was asked to copy. 1,200 tokens: both right, 12.7 s; 2,040: right, 31.2 s (one run each; 300: 2.3 s). 6, 10 and 14 threads: 2.3, 2.0, 2.0 s. Not tried: `strata-vision-hip`, the reader on the card (reported 0.40 s for 972 tokens on an R9700, about 1.4 GiB of VRAM, never run on RDNA3).
+- Engine start, 6.6 s: Python 0.7, picture reader 0.3, engine setup 1.1, experts into RAM 2.2, experts to the card 1.1, rest about 1.2. Reading and copying to the card at the same time could save about 1 s (estimate).
+- Compaction: nearly all of it is writing the summary. `FAST_COMPACTION_THINK=0` means no limit: 14.1 s.
+- Compaction with 16 instead of 512 thinking tokens: 5.3 s, no faster, and only 1 of 4 planted facts kept in the answer (one run; 4 of 4 with 512). Keep 512.
+
+## Pictures read on the card, 2026-12-26
+
+`strata-vision-hip` runs on gfx1101 (first report we know of). Build:
+
+```bash
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS=gfx1101 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ && ninja -C build-vision strata-vision
+```
+
+- The reader alone, 1,150-token picture: CPU 12,525 ms; card 1,094; with `STRATA_VIT_FA=1` and `STRATA_VIT_HPA16=1` 320. Both are on by default on gfx1101 now. Likeness of the output to the CPU reader 0.999995.
+- `STRATA_VIT_STREAM` (new, on by default on gfx1101): the layers' matrices stay in RAM and go to the card one layer at a time. 1,294 -> 463 MiB, 315 -> 343 ms, same output.
+- Whole request, code screenshots at 1080p and 1440p, "copy lines 12 and 28": CPU with 300 tokens 2.2 s, 0 of 8 lines right; CPU with 1,200 about 12 s, all right; card with 1,200 1.0 s, with 2,040 1.75 s, with 4,000 1.8 to 3.0 s, all right. The first picture takes 1 to 3 s longer because the reader starts.
+- Settings: `"vision": {"exe": "build-vision/bin/strata-vision-hip", "cpu_exe": <the CPU reader>, "gpu": true, "elastic": true, "elastic_mib": 470, "max_tokens": 2040}` and `--vram-reserve-mib 576`. With 288 only about 250 MiB are free and the CPU reader takes over. The larger reserve costs 144 of 5,702 expert places; by the earlier measurement of the cache size about 1 % of the chat speed (not measured again).
+- Tests: `7800xt/bench/vision_bench.py` (reader alone), `7800xt/bench/vision_chat.py` (through the engine).
+
+## Reading tool results faster, 2026-12-26
+
+Where an agent's time goes (`7800xt/bench/speed_turns.py`, 16 turns up to a 32.8K-token chat): 13.9 s, of which 9.9 s (71 %) is reading new text and 3.7 s writing. Long chats themselves are not much slower: 303 tok/s at 9.5K tokens, 322 at 29.6K, 285 at 85.6K, 252 at 174.8K.
+
+`STRATA_PF_AHEAD=N` (new, off by default): during a layer's attention half the link to RAM is idle. The engine now uses it to copy the experts that took most tokens in recent reads, up to N, before it knows the routing. About 95 % of the copied ones are then used. With it the CPU share is steered by rows (`STRATA_PF_BALANCE`), because the old rule does not see experts that are already on the card.
+
+Time to read a tool result, ms (`speed_read.py`, 4 rounds):
+
+| tokens | `SHARE_NT=32` only | + `PF_AHEAD=64` |
+|---|---|---|
+| 172 | 181 | 182 |
+| 506 | 286 | 264 |
+| 984 | 406 | 368 |
+| 1,293 | 494 | 441 |
+
+- `STRATA_PREFILL_CPU_SHARE_NT=32`: the CPU may take experts with up to 32 tokens instead of 8.
+- `STRATA_PREFILL_STREAM_MIN=2304`: where the big-read path takes over. With copy-ahead the small path wins up to about 2,200 tokens (1,602 tokens: 528 against 578 ms; 2,176: even; 2,942: 852 against 842).
+- Whole agent run, old / new / old settings: reading 9.87 / 9.41 / 9.86 s (-4.6 %).
+- `STRATA_PP_VERIFY_RESTORE=1`: 6,800 slots given back after reads with copy-ahead, 0 wrong bytes.
+
+`STRATA_MERGE_FIRST=1` (new, off by default): the last 4 prompt tokens and the first answer step were two runs of the model; now one. 12 ms less on every answer. `STRATA_REFILL_LATE=600` (new, off by default, needs the merge): the cache slots a read borrowed are given back while that first step runs. 26 to 32 ms less reading, but 13 to 18 ms more for the first words.
+
+Everything together, the same chat for every arm (`speed_turns.py`): reading 9.87 -> 9.05 s (-8 %); a whole turn about 4 to 5 % shorter (one run each; the answers differ a little in length).
+
+Do they change the answers? `first_logits.py` compares the raw scores of the first token, 10 prompts, mean KL:
+
+| CPU share off (nearly repeatable) | KL |
+|---|---|
+| the same settings again | 0.002 |
+| copy-ahead | 0.003 |
+| merged first step | 0.007 |
+| for comparison, today's settings run twice (CPU share on) | 0.014 |
+
+A trap: `speed_turns.py` first fed each arm's own answers back into its chat. One other word led to another chat, and the sums could not be compared (one arm looked 27 % faster, only because it answered "I have read part 3" to everything). Every arm now gets the first arm's answers.
+- No gain: `STAGE_GRP=96`, `STAGER_THREADS=4`, `STRATA_PREFILL_CPU_SHARE_AUTO=1`, `STAGED_SPARSE_EV`, `I8_DEFER`, `PF_FEWROWS`, fixed CPU shares of 0.3 to 1.
+
+## Automatic checking for Pi, 2026-12-26
+
+`7800xt/pi/auto-check.ts`: after the agent edits files, their syntax is checked (Python, JSON, shell, JavaScript) before it stops, and only new problems go back to it, at most twice. `AUTO_CHECK=0` turns it off. Tried with the real Pi and model (`bench/check_edits.py`): silent on a good edit; a broken edit went back and was repaired; one the user asked for in exactly that form is left alone. Not tried: a long real session, stopping in the middle of a check.
+
+## Compaction prepared ahead, 2026-12-26
+
+`7800xt/pi/fast-compaction.ts`: when the chat rests within 24,000 tokens of Pi's limit (`FAST_COMPACTION_EARLY=N`, 0: off), the summary is written, the place to cut is chosen (about the newest 20,000 tokens stay) and the engine reads the shortened chat. The compaction then uses all of it. What was said in between is behind the cut and stays. A message from the user stops the work; an interrupted read is taken up again at the next rest. The prepared summary is not used with custom instructions, or if the chat grew by 60,000 tokens or more since.
+
+Real Pi, `compact_wait.py NAME:ONLY=early` against `ONLY=fast`:
+
+| chat | way | compaction | next answer starts after | runs |
+|---|---|---|---|---|
+| 87K | as before | 5.3-7.2 s | 5.4-5.8 s | 3 |
+| 87K | prepared | 0.0 s | 0.5-0.6 s | 4 |
+| 222K | prepared, reading not finished | 0.0 s | 7.6 s | 1 |
+| 222K | prepared | 0.0 s | 0.5 s | 1 |
+
+Planted facts: before 4/4 three times; prepared 3/4 once (not explained: the lost fact was not looked up in that run) and 4/4 five times; the fact told after the summary was right every time. A message sent while the summary is being written: answer after 0.4 s at 87K, 1.5 s at 222K. In 14 more runs (7 each way, 50K chats) both kept 4/4.
+
+Pi's own automatic compaction, `compact_auto.py` with a context window of 100,000 tokens in place of the real one:
+
+| | as before | prepared |
+|---|---|---|
+| a long message crosses the limit: compaction, next answer | 7.3 s, 10.2 s | 0.0 s, 4.7 s |
+| an agent run crosses it: the pause in it | 15.0 s | 3.5-3.6 s |
+| the same without a rest before it, but a slow tool in it | 14.4 s | 2.9-3.7 s |
+
+Slow tools: after 4 s of a running tool the preparation starts as well; the next request stops it if it is not finished; 3 tries that came to nothing at most; an older finished summary stays until the new one is done. A run with neither a rest nor a slow tool near the limit still waits. In the first version the model repeated the slow command after the compaction, because the summary listed it as open; a sentence at the end of the summary (the newer messages are right) stopped that in all later runs. Facts with a slow tool: 3/5 once (not explained), otherwise 5/5; in the last series 4 prepared and 5 normal runs, all 5/5.
+
+Compacting while the shortened chat is still being read: that read goes on, next answer after 3.1 s instead of 5.6 s (one run).
+
+## The reading switches one by one, 2026-12-26
+
+`speed_turns.py`, 16 turns with fixed answers, 33K-token chat, two engine starts each in the order a b c d e e d c b a. Seconds:
+
+| settings | whole chat | read | write |
+|---|---|---|---|
+| live settings | 13.68, 14.12 | 9.88, 10.12 | 3.51, 3.72 |
+| live settings, `--vram-reserve-mib=576` (for pictures on the card) | 14.33, 14.03 | 10.16, 10.09 | 3.88, 3.66 |
+| + copy-ahead set | 13.57, 13.89 | 9.61, 9.61 | 3.68, 4.00 |
+| + `STRATA_MERGE_FIRST=1` | 13.34, 13.31 | 9.38, 9.41 | 3.68, 3.61 |
+| + `STRATA_REFILL_LATE=600` | 13.36, 13.12 | 9.04, 9.04 | 4.04, 3.80 |
+
+The late refill mostly moves time from "read" to "write": not in the proposed set. Without it: -4% for the whole chat. The larger reserve may cost about 2%, but that is inside the spread between runs. Answers with everything on: 95 of 96, lookups 3 of 3 (live settings earlier: 96 of 96).
+
+## Engine start, 2026-12-26
+
+`STRATA_FILL_QUEUED=1` (new, off by default): at the start every expert went through a staging buffer to the card, one blocking copy at a time. Pinned ones now go out as queued copies straight from RAM: 9.5 -> 25.5 GB/s, 1.25 -> 0.47 s. Whole start 6.61 -> 5.81 s (old / new / new / old: 6.62, 5.81, 5.81, 6.61). First-token scores identical on 4 prompts.
+
+`start_times.py` shows when each log line appears. The GEMM warm-up (1.4 s) costs nothing, it runs beside the read. Largest rest: 2.3 s for the experts into RAM, of which 1.2 s is copying at 17 GiB/s.
+
+## Short reads leave the card idle, 2026-12-26
+
+`STRATA_PF_KSPLIT=120` (new, off by default). The down projection of the hyper-connection read ran as 3 blocks for up to 128 tokens (60 compute units), each walking 8,192 columns alone: 12 ms per read at 118 tokens and 13 ms at 676. Now up to 32 parts of the columns run side by side and are added in a fixed order.
+
+| | 118 tokens | 234 | 676 |
+|---|---|---|---|
+| this step | 12 -> 4 ms | 13 -> 5.5 ms | 13 -> 11 ms |
+| the whole read | 147-148 -> 134-138 ms | 183-184 -> 176-178 ms | 286-288 -> 286 ms |
+
+First-token scores against the same settings without it, 10 prompts: mean KL 0.07, one prompt 0.51 (the live settings differ from the same reference by 0.04, that prompt 0.15; same settings again: 0). Cause: rounding, and the new one is closer. Against an exact FP64 sum on random data (`ksplit_exact.hip`) the relative error is 2.6e-5 before and 0.06e-5 after at 118 tokens, 2.6e-5 and 0.6e-5 at 676. Answers 96 of 96, lookups 3 of 3.
+
+All proposed settings (without the late refill) against the live ones, `speed_turns.py`, order old new new old: 13.61, 13.15, 13.20, 13.78 s, -4%; reading -5%.
+
+Tried and dropped: the router and the shared expert's gate in one split step, about 1 ms, not measurable. Turning off `STRATA_HC_Q8` for its unpacking (4 ms): nothing gained. What is left of a 118-token read is mostly experts from RAM (about 50 of 115 ms).
+
+## Copies of saved chat state, 2026-12-26
+
+Every read ends with a checkpoint: 62 MB of running state to RAM, through one 2 MB buffer, DMA and memcpy one after the other. `STRATA_CKPT_ASYNC` is compiled out for HIP and would need the same 62 MB on the card.
+
+- `STRATA_CKPT_PINNED=1` (new, off by default): DMA into one pinned buffer, the memcpy into the checkpoint in the background; every reader waits through the existing `conversation_checkpoint_join`. Save 7.8 -> 5.6 ms, a short read 132 -> 128 ms, 180 -> 175 ms at 234 tokens (order old new new old). Scores identical on 10 prompts.
+- `STRATA_COPY_PIPE=1` (new, off by default): the two halves of a 4 MB buffer in turn. Parking 222K tokens 452-472 -> 386-407 ms, bringing them back 312 -> 242 ms; 80K back 109 -> 86 ms (`switch_chats.py`, two starts each). `copy_roundtrip.cpp`: 40 sizes and offsets, 0 wrong. `conversation_copy_streams_test` fails with and without it: it allows 16 MiB for a first copy stream, this driver takes about 145.
+
+The whole proposed set against the live settings, `speed_turns.py`, order old new new old: 13.77, 13.04, 12.91, 13.78 s: -6%, reading -7%. Answers 96 of 96, lookups 3 of 3.
+
+    STRATA_PREFILL_CPU_SHARE_NT=32 STRATA_PF_AHEAD=64 STRATA_PREFILL_STREAM_MIN=2304 STRATA_MERGE_FIRST=1 STRATA_PF_KSPLIT=120 STRATA_CKPT_PINNED=1 STRATA_COPY_PIPE=1 STRATA_FILL_QUEUED=1 STRATA_ARENA_POPULATE=4
+
+## Engine start, second part, 2026-12-26
+
+From the server's start until it answers, model files in the file cache: 6.6 s with the live settings, 4.4 s now.
+
+| step | saves | how |
+|---|---|---|
+| copy the experts to the card | 0.8 s | `STRATA_FILL_QUEUED=1`, see above |
+| pin 20 GB of RAM | 0.5-0.6 s | `STRATA_ARENA_POPULATE=4` (new, off by default): amdgpu faults and clears an untouched region on one thread, 1,170 ms; 4 threads first, then pinning: 515 ms. 1, 6, 8, 12 threads: 1,112, 559, 591, 522 ms |
+| picture reader | 0.35 s | on the card it starts with the first picture, nothing is loaded at the start |
+| the server's own code | 0.1-0.2 s | `python -m serve.server`: a file run as a script is compiled at every start, a module comes from Python's cache |
+
+Tried: more threads for reading the experts (`STRATA_ARENA_THREADS`, 6 stays): 3, 6, 10, 14, 20 threads read 13.6, 17.0, 17.5, 15.3, 15.3 GiB/s.
+
+With `PYTHONDONTWRITEBYTECODE` set (some tools set it for their shells) every start is about 0.25 s slower.
+
+Everything on, `--vram-reserve-mib=576`: answers 96 of 96, lookups 3 of 3; agent chat 13.27, 12.69, 12.73, 13.29 s (old new new old, without the larger reserve); a screenshot of code 1.5 s, the first one 2.8 s, both asked lines right.
+
+## Instructions that change by themselves, 2026-12-26
+
+Recorded Pi sessions with this model (2, 504 answers): 30 reads of more than 4,000 tokens hold 87% of all tokens read. Seven of them read a chat of 98,000 to 202,000 tokens again, 42 to 72 s each; in six of those Pi's instructions had changed just before.
+
+One cause, reproduced with a dummy server: Pi lists its MCP servers in the system message, first as "connecting: its tools are not listed yet", later with their description, and a server that failed moves to another section. All of it is at the front of the prompt.
+
+`pi/chat-front.ts` remembers how the list looked in the end and shows that from the first message on. After one start to learn it, every message of two Pi starts and two continued chats had the same instructions, byte for byte.
+
+First word, engine with `--conversation-spill-persist --conversation-spill-idle-s 0`:
+
+| | as Pi does it | steady |
+|---|---|---|
+| `bench/front_change.py`: 2nd message of a new chat | 2.89 s | 0.05 s |
+| chat of 124K tokens opened again, 1st message | 26.57 s | 1.02 s |
+| the same, 2nd message | 1.51 s | 0.11 s |
+| real Pi with 7 servers: 2nd message of a new chat | 1.58 s | 0.05 s |
+| real Pi, chat of 84K tokens opened again, 1st message | 18.33 s | 1.23 s |
+| the same, 2nd message | 1.02 s | 0.08 s |
+
+One run each. A server that is new, fails for the first time or changes its description still costs one full read.
+
+## Changes in the middle of a chat, 2026-12-26
+
+A tool switched on, a plugin updated between two sessions, another folder, another thinking level. Pi records them where they happened but moves them to the front of the prompt, and the engine reads the whole chat again. Qwen4's template takes system messages anywhere, so `pi/chat-front.ts` leaves the front alone and puts the change where it happened, in the template's own words. The server's half: `front_effort` (`serve/qwen4_dialect.py`) and `declared_in_chat` (`serve/frontend.py`).
+
+Real Pi, chat of 82K tokens, first word after a change of the level (`bench/level_change.py`): high to low 18.88 s before, 0.13 s now; every change between high, medium, low and off 0.10-0.13 s, also after Pi was started again. A tool switched on (`bench/tool_added.py`): 19.7 s before, 1.5 s now, with two calls and the answer in it.
+
+Does the model follow it?
+
+| | in the chat | at the front |
+|---|---|---|
+| new tool, right first call (`bench/note_forms.py`) | 12 of 12 | 12 of 12 |
+| new tool in real Pi, chats of 46K-115K tokens | 4 of 4 | not repeated |
+| changed instructions (`bench/note_rules.py`) | 24 of 24 | 24 of 24 |
+
+In one of the four Pi chats the model saved the first note a second time.
+
+Thinking, median characters over 8 questions (`bench/level_forms.py`, chat of 60 KB; the same setting varies by about a third between runs): Pi's high at the front 594-653, medium 294-491, low 96-156, off 0. Changed in the chat: to high 425-480, to medium 406-463, to low 72-74, to off 0. So high is a little weaker when it comes later.
+
+What did not work: the same text as a user message. The model then did not trust it ("I don't have a save_note tool") or gave up in 1 of 3 chats; right first calls 8-11 of 12, in the tool's result 3 of 12. The server turned late system messages into user messages without saying so, which hid this at first.
+
+Found on the way: for "off" Pi sends no level for this model, and the server then thinks as by default. The extension sends "none".
+
+The recorded session with 468 requests, replayed: the front changed 8 times before, 2 times now, both for changes over the limit of 40,000 characters.
+
+## Writing speed on a recorded chat, 2026-12-26
+
+`bench/replay_session.py` continues a recorded Pi session at 16 places (14K to 110K tokens, about 6,000 tokens in all) with the sampling Pi uses (temperature 1, top_p 0.95, top_k 20). **180 to 184 tok/s, not the 304 of the agent test**: that test copies much of its text, real thinking is harder to draft. The same sessions show 92 to 103 tok/s with the engine of that time.
+
+A step takes 12 to 13.5 ms whether the chat has 14K or 192K tokens, 2.1 tokens come out of it, 62% of the drafts are kept, and 91 to 98% of the expert lookups hit the card. So the drafter is the limit there, not the length of the chat or the experts.
+
+| arm | tok/s | drafts kept |
+|---|---|---|
+| live settings | 180, 180 | 62, 63% |
+| all switches of 2026-12-26 | 179 to 183 | 61 to 63% |
+| temperature 0.6 / 0.8 | 184 / 178 | 64 / 62% |
+| drafter and model share their random draws (`STRATA_DF2_COUPLED`, from `no-gain.patch`) | 184, 180 | 56, 57% |
+| the same with the wrong seed (shows that the switch works) | 167 | 49% |
+
+Places up to 130K tokens, one run each: temperature 1 171 and 175, temperature 0 184, `--draft-conf` 0.3 / 0.7 174 / 164, `--draft-cap=5` 175. Nothing here is outside the noise except 0.7 and the wrong seed. The shared draws are out of the code again.
+
+## A better draft model? 2026-12-26
+
+On the recorded chat (replay_session.py, 130 places): 55-60% of the drafts kept gives 172 tok/s, 60-65% 181, 65-70% 193. So 5 points more are worth about 10 tok/s.
+
+Training DBlaze further here: a network of its size (257M trained parameters in the test, random data) fits, 5.7 to 8.0 GiB, 180 to 290 draft positions a second; the engine can write the features (`STRATA_TAP_FILE`, about 40 KB a token). Not done: DBlaze-FT was already trained on 109,000 answers with 12 cards, one night here is about 1% of that.
+
+Newer models of the same shape (81 tensors, `terminal/tools/dflash2_pack.py --q4_0`), not tested yet:
+- omkardamame/Qwen4-35B-A3B-DFlash2-v3: 25M tokens of coding agents, tool calls and 12K-32K documents, 24K draft vocabulary. Their own numbers: 2.2% faster than their v2.
+- incoai/Qwen4-35B-A3B-DFlash2: RadixArk's model trained on long contexts.
+- audreyt/...-r12 (tool calls; 4 to 7% slower on the rest) and linjian257/DFLASH3-NB (tool calls and JSON): less fitting.
+
+## Engine start, third part, 2026-12-26
+
+From the server's start until it answers. "Cold": the model's files were pushed out of the file cache first (`bench/cold_files.py`), like after a reboot.
+
+| settings | warm | cold |
+|---|---|---|
+| live | 6.6 s | 13.1 s |
+| second part (above) | 4.4 s | 10.9 s |
+| with the three below | 3.5 s | 8.4 s |
+
+- `STRATA_EARLY_READ=1` (server, `serve/early_read.py`): asks Linux for the model's files while Python and the engine set up. The drive was at 1 GB/s for the first 3 s, at 3.4 after. Cold 10.9 -> 9.4 s, warm unchanged. Linux cuts one request down to the read-ahead size (256 KB) without saying so: with 8 MB steps nothing happened.
+- `STRATA_ARENA_LATE=1` (engine): the experts are read in the background and each finished layer goes to the card at once, instead of read all, then copy all. `blob()`, `blob_at()` and `device_alias()` wait for a layer that is not there yet. Warm 4.43 -> 3.95 s, cold 9.0 -> 8.4 s.
+- `STRATA_ARENA_SCATTER=1` (engine): `preadv` puts each expert's piece at its place, without a buffer in between: 15 -> 24-28 GiB/s, warm 3.98 -> 3.60 s (3 starts each).
+- Check: `STRATA_FILL_VERIFY=1` reads every expert on the card back and compares it, and prints a checksum of all experts in RAM. Same checksum with the old and the new way, warm and cold. `quality.py`: new 96/96 twice, before 96/96 and 95/96 (one long sum, seen on both sides), lookups 3/3.
+- One pair of starts took 39.6 and 17.4 s, right after a training test; it did not come back in later cold starts. Cause not found.
+
+No gain, taken out: reserving the experts' memory in the background during the setup (3.56 against 3.57 s; the other steps got slower by the same amount). More reading threads: 10 and 14 are 0.25 s slower than 6.
+
+## What a step costs in a real chat, 2026-12-26
+
+A recorded Pi chat checks about 3 words a step, the benchmark up to 8. `bench/trace_steps.py` splits a rocprofv3 trace by the number of words (profiler on, our own PM4 launches off, so the times are too long).
+
+- The fixed cost is reading weights. The Q8_0 matrices (1.3 GB a step) run at about 500 to 540 GB/s and the experts' jobs at about 500; the card's memory peaks at 624. They take 26 us for 2 words and 28 for 8. Only `gr_down` / `gr_up` (81 each a step) are slower, 330 and 220 GB/s; estimated gain of another rewrite: 1 to 2%. Not tried.
+- Experts missing from the card cost about 0.3 ms of a 12.9 ms step (regression over 126 answers).
+
+Drawn drafts (`drawn-drafts.patch`, `STRATA_DF2_PROB=1`; not in the code): the drafter draws its words from its own odds, and the model keeps each with min(1, p/q) and otherwise draws from the rest. The method keeps the model's own distribution; the patch was not tested for that.
+
+| | before | drawn |
+| --- | --- | --- |
+| first guess kept, every guess offered (3412 / 3149 rounds) | 63.6% | 67.0% |
+| second guess kept | 58.7% | 61.3% |
+| guesses kept a round | 1.59 | 1.68 (1.71 with `STRATA_DF2_PROB_DT=0.6`) |
+| recorded chat, normal settings, 40 places, 2 runs each | 175, 172 tok/s | 176, 176 (`DT=0.7`) |
+
+About 1%, no more than the runs differ among themselves. `--draft-conf` 0.3 and 0.15 gave 182 to 183 and 177 to 178 with either method.
+
+## Choosing what to look at in a long chat, 2026-12-26
+
+While reading, 10 of the 40 layers choose for every new token the 512 four-token blocks of the chat to look at. That step grows with the chat: 18% of a 7,000-token read at 40K tokens of chat, 26% at 165K. It has two jobs, scoring every block (73%) and picking the best (27%).
+
+- `STRATA_SELECT_WMMA_F16=1` (new, off by default, gfx11): two fp16 halves of each number and three products, instead of three bf16 parts and six. Alone (`bench/select_scores.hip`, 192 queries): 1.03 -> 0.55 ms at 37,500 blocks, 0.28 -> 0.14 at 10,000, 1.82 -> 0.95 at 65,000. Largest error against FP64 5.8e-7 of the top score, before 3.9e-7. On a real read 7,983,348 of 7,983,353 chosen blocks were the same as before.
+- `STRATA_TOPK_PF=1` (new, off by default): from 7,168 blocks on the picking takes the existing wide v2 kernel. 305,220 queries, 0 with other blocks. The sampling kernel (CUDA only) also gave the same blocks but was slower.
+
+`speed_read.py`, about 100K tokens of chat first, medians, order old new new old and old v2 v2 old:
+
+| tokens read | before | F16 | F16 + v2 |
+|---|---|---|---|
+| 481 | 285 ms | 275 | 270 |
+| 1,716 | 614 ms | 582 | 569 |
+| 7,388 | 2,068 ms | 1,918 | 1,883 |
+| a turn | 891 ms | 835 | 819 |
+
+A chat of 32K tokens gains almost nothing (`speed_turns.py`, reading 9.08 -> 9.01 s; live settings 9.88). Answers 96 of 96 in 3 of 4 runs, 95 in one (the Python question that sometimes slips); the old settings 96, 96, 95 in the same hour. Lookups 3 of 3 every time.
+
+First-token scores move, because a rounding change is enough for that. Mean KL to the plain FP32 kernel (`STRATA_SELECT_WMMA=0`), 10 prompts: another FP32 kernel 0.026, before 0.077, F16 0.084. The picking alone changes nothing.
+
+## The attention of a long read, 2026-12-26
+
+A 14,238-token read behind about 100K tokens of chat: the prompt attention is the second largest job (735 + 232 ms of 3,500).
+
+- It does not wait for memory much: with every read going to the same 32 rows (wrong answers, timing only) 232 -> 222 ms.
+- `STRATA_PA_TRIM=3` on gfx11 (new, off by default): V codes turned with DPP while staged and loaded 16 at a time, two codes converted an instruction. 232 -> 221 ms, 735 -> 699. First-token scores identical on 10 prompts. The whole read 3,498 -> 3,477 ms (0.6%).
+- Trims 4 and 5 there: 301 and 232 ms.
+- Two queries a matrix tile (`pair-attention.patch`, `STRATA_PA_Q2=1`, not kept): a pair's cells are 1.3 times one query's, so a third less matrix work, but 234 ms with the lists merged in the kernel, 252 with the merge in its own job, 217 with the next chunk also read ahead. 238 registers and 21 KB of shared memory a group leave room for 6 groups where the one-query kernel has 8. The scores move about as much as with other rounding changes.
+
+Repeated text in 60 recorded chats: 13% of the tool output's text is lines the chat already had, nearly all from files read again after an edit. Not worth filtering.
+
+## What still limits writing in real chats, 2026-12-26
+
+Three recorded Pi chats continued at 30 places each (`replay_session.py`, `STRATA_SPEC_TRACE`): 12,703 rounds, 183 tok/s, 13.3 ms a round. The drafter's rounds are 98% of them; 42% keep no guess.
+
+- Copies at hand from 2 matching tokens on instead of 16 (`--suffix-draft` is the shortest match): in 31% of the rounds, half of them the drafter's own guess. Where they differ the copy is mostly right from about 8 matching tokens on while the drafter is below 80%. Best possible choice between the two: 0.6% more words. Not built.
+- Copied stretches longer than the window (16 and more): about 12% of all written words, already the cheapest ones. A window of 32 would save under 1%.
+- Text of earlier chats as a source: helps at 1 to 4% of the places. Not built.
+- Temperature 1, 0.8, 0.6 on two chats, 24 places: 175 and 178, 176 and 181, 175 and 180 tok/s. No difference.
+
+Only a drafter that guesses this text better is left.
+
+## Pi's window and the web window, 2026-12-26
+
+- Pi in a terminal is drawn after 0.2 s and complete after 0.5 s; its MCP servers have all answered or failed after 1.6 s. Nothing to gain.
+- pi-web-ui 0.122.0 (Pi 1.10.0 inside) loads the same extensions. Tested with a second copy (own data folder, port and dummy model): instructions and tools stay the same from message to message.
+- It starts a new chat with 22 tools and a `load_tools` tool. After its service was started again, the same chat has 29 tools, at the front of the prompt: a full read of the chat. With `chat-front.ts` the front stays as it was and the change is added at the end, once: 11,089 characters, about 3,000 tokens (16,247 before the note named only the lines that are new or gone, not the whole lists). A chat shorter than that change is still read again.
+- MCP servers (three test ones: fast, 5 s to start, one that fails): they do not show in the instructions or the tool list of the web window, so they do not change the front, also not after a restart.
+- A chat is on screen 0.1-0.3 s after the page is loaded. The first page after the start of the service waits for the slowest MCP server (5 s in the test; a server gets 8 s at most; eight real ones: 2 s).
+- With the real engine (all proposed settings, a second copy of the web window): two files read and answered in 5 s; then engine and web service started again and the chat continued: 16,207 of 19,074 tokens came back from the drive in 0.22 s, 2,867 were read (the note about the seven new tools and the question), 1.1 s. The model knew the code from before and named the new tools.
+
+## Everything at once for half an hour, 2026-12-26
+
+`bench/soak_mixed.py`, all proposed settings, picture reader on the card, 30 minutes: three chats in turn (up to 180K tokens), tool results of 200 to 50,000 characters, three thinking levels, 55 pictures, 158 answers cut off halfway. 887 turns, no error, the chat's code word right 217 of 217 times. Free video memory 180 to 324 MiB without a trend, the engine's RAM 32 GB after a minute, 37 to 39.5 GB from minute 6 to the end; reading 2,500 to 4,200 tok/s in every minute.
+
+## Another drafter: omkardamame/Qwen4-35B-A3B-DFlash2-v3, 2026-12-26
+
+Same shape as DBlaze-FT, converted the same way (`dflash2_pack.py ... --q4_0`, 405 MB). Both with the same settings, order alternating:
+
+| test | DBlaze-FT | DFlash2-v3 |
+|---|---|---|
+| agent test, 3 pairs | 296.5, 300.1, 288.3 (295.0) | 311.3, 299.3, 310.1 (306.9, +4%) |
+| three recorded Pi chats, 7 pairs of 25 or 40 places | 168 172 196 201 192 189 171 (184) | 164 170 205 199 194 196 173 (186, +1%: a tie) |
+
+It offers more guesses and a smaller share of them is kept (54-61% against 61-66% in the recorded chats), so more tokens a round in a slightly longer round. Cut-off `--draft-conf` 0.4, 0.6 and 0.7: no better than 0.5 for either; 8-bit weights: no better than 4-bit. Four minutes of `soak_mixed.py`: 114 turns, no error.
+
+## Room for the picture reader, `STRATA_VRAM_GIVE=1`, 2026-12-26
+
+A chat with a picture opened again after a restart: 379 MiB of video memory were free, the reader asks for 470, so the picture was read on the CPU, 29.6 s. A fixed larger reserve (576 MiB) was not enough and costs every chat expert slots. With the switch the `VRAM` command works without `--vram-elastic`: the expert cache gives slots up the way it does for a growing K/V, only when a picture comes and only as many as are missing (0 to 243 MiB of 11,359). They are not mapped again (that faults on Linux ROCm), so they stay free for the next picture. The same chat: 3.7 s, reserve back at 288 MiB. Three runs of `soak_mixed.py` with it: 227 turns, 16 pictures, all on the card, no error.
+
+## The start after a long session, 2026-12-26
+
+Three minutes of heavy use push 8 to 16 of the 24 GB of the model's file out of the page cache (the engine's own copy, the chats kept in RAM and the ones on the drive need the room), and once the engine has stopped 32 GB of RAM are empty. `python terminal/serve/early_read.py CONFIG` asks for the missing part again, 3 s in the background after the engine's stop. Next start, sessions of 3.5 minutes before each: 3.8, 3.7, 3.8 s with it; 4.3, 8.4, 6.4 s without (12.3 s once before). It belongs into the start script, behind the engine's stop, only when 36 GB of RAM are available.
+
+## A better cut-off for the drafts of DFlash2-v3: at most 1%, not built, 2026-12-26
+
+Three recorded Pi chats at 20 places each with every guess offered (`STRATA_SPEC_TRACE_NOPICK=1`, `--draft-conf 0`). The drafter is far too sure: where the product of its probabilities is 0.5 to 0.6, 25% of the guesses are kept; 0.8 to 0.9: 53%; above 0.97: 90%.
+
+Computed on the trace with the measured cost of a round, 8.8 ms + 1.43 ms a word checked (tok/s):
+
+| chat | cut-off 0.5 (now) | best single cut-off | logistic rule (probabilities, depth, history), learned on the other two chats | every round cut perfectly |
+|---|---|---|---|---|
+| 1 | 174.3 | 174.4 | 175.9 | 208.5 |
+| 2 | 195.8 | 197.1 | 197.9 | 234.1 |
+| 3 | 180.7 | 180.7 | 181.7 | 215.3 |
+
+Why a word more costs that much: its 8 experts in each of 40 layers are up to 668 MB to read, 1.1 ms at the card's 624 GB/s and 1.3 at the 500 the kernels reach (less where two words share experts). So with this model and card more speed in real chats needs guesses that are right more often, not a better choice among them.
+
+## The web window read half a chat again after every long file, 2026-12-26
+
+pi-web-ui (`request-context.js`) replaces old results of read, grep and find of more than 24,000 characters by an excerpt once a chat is over a budget (70% of the limit, minus the answer and the front). It cuts one more with every new result, so the engine has to read everything behind the first change again. `chat-front.ts` now puts the whole results back; a full chat is compacted, as in a terminal.
+
+Test window with a limit of 70,000 tokens, real engine, files of 9,200 tokens, one run each:
+
+| | before | now |
+|---|---|---|
+| read again after the third file | 20,094 tokens, 4.8 s | 9,249 (only the new file), 2.1 s |
+| after the fourth | 21,609, 4.8 s | 9,254, 2.8 s |
+
+With the normal limit it starts later and there is more to read again (not measured). The chat uses more of the limit than before, so it is compacted sooner. Compaction itself in the web window: the summary was ready, 2 ms; the code word and all five numbers were still known after it.
+
+## The request for a summary ended up in the summary, 2026-12-26
+
+"Stop working on the task for now and do not call any tools" came back in the summary as a wish of the user, up to "do not call any tools until instructed otherwise" and "paused at the user's request". The new wording says that the request comes from the program and is to be left out. `bench/compact_leak.py`:
+
+| | before | now |
+|---|---|---|
+| three short made-up chats | 10 of 24 summaries | 0 of 36 |
+| recorded Pi chats, cut off after a tool's result (15 places) | 0, all usable | 0, all usable |
+
+Two other wordings: 2 of 24 repeated it; 4 of 36 were not usable. The old lines did not stop the model: after the summary of an unfinished task it went on working 30 of 30 times, 7 of them with such a line in it.
+
+## Many tools switched on in a long chat, 2026-12-26
+
+In the recorded Pi chats since December 10, 1.07 of 1.42 million tokens read were read before; nearly all of it in nine rereads of 98,000 to 202,000 tokens or after a compaction. `bench/front_replay.mjs` runs recorded chats through `chat-front.ts` offline: three changes of tools or instructions in all recorded chats would still have caused one, because the messages about them were longer than 40,000 characters.
+
+Now only text that no longer holds counts, not new tools (they take the same room at the front), and in a long chat a sixth of its size is allowed. One of the three is left: 100,000 characters of tools switched on and off again within 8 minutes.
+
+Real Pi and engine, a chat of 120,000 tokens, 61 tools (21,700 tokens) switched on, one run each (`LATE_MORE=60 bench/tool_added.py`):
+
+| | as Pi does it | chat-front.ts |
+|---|---|---|
+| switch them on and use one | 33.6 s | 6.2 s |
+| right tool with the right values | 2 of 3 (one not found) | 3 of 3 |
+
+## Thinking level, answers that end in their thinking, commands that never end, 2026-12-27
+
+71% of what the model wrote in the recorded Pi chats since December 10 is thinking (274,543 of 384,875 tokens). `bench/level_agent.py`: real Pi, six small coding tasks with hidden tests, stopped after two rounds and a bit:
+
+| level in Pi | right | written a task | median time |
+|---|---|---|---|
+| low | 10 of 13 | 12,400 | 46 s |
+| medium | 9 of 12 | 14,000 | 65 s |
+| high | 11 of 13 | 16,500 | 47 s |
+
+No gain from a lower level: less thinking, more attempts. The numbers are too few to rank the levels.
+
+**An answer that ended in its thinking.** One run wrote 20,365 tokens of thinking, stopped in the middle of a line of code and did nothing. Asked again at (nearly) that place, the model went on 60 of 60 times; the cause is not known. The server's option `"think_eos_ban": true` (off by default) steps over such an end. Provoked with a bias of 14 on the end token (`bench/think_end.py`): 7 of 10 answers empty without it, 0 of 10 with it. It goes into the config file by hand; `start.sh` does not set it.
+
+**Does the sampler ever write a word it must not?** `bench/impossible_words.py` records about 38,000 words and scores them in a second start. One was outside top_p 0.95 (the model gave another word 98%). Three replays gave that place 97.5 to 98.1%, and between two replays of the same text the log probability moves by 0.05 on average, 0.7 at p99 and 2.5 at most (4.3 against a run without drafts). So the one word is explained by rounding; no sign of a fault.
+
+**Commands that never end.** 3 of 38 runs above waited for a command with an endless loop, without a time limit, until the test's own limit. `pi/command-limit.ts` gives a command without a limit one of 300 seconds (`COMMAND_LIMIT`). In 1,482 recorded commands 596 had none; the longest took 124 s. `bench/hung_command.py` with a limit of 10 seconds: Pi goes on and finds the endless loop; without it, it was still waiting after 60 s.
+
+## How far a better draft model could go, and the temperature, 2026-12-27
+
+Three recorded Pi chats, 14 places each, one run per value: temperature 1.0 (what Pi sends here) 182 tok/s (173, 194, 178), 0.8 187 (176, 202, 182), 0.6 189 (172, 201, 193). The answers' quality at the lower values was not tested; the setting stays.
+
+The ceiling for any draft model: in 28,754 words of thinking (written at 1.0, scored by `bench/impossible_words.py`) the model took its own favourite word 82.6% of the time. A draft model that always guesses that word would reach about 238 tok/s with 7 guesses a round and 247 with 15, at 8.8 ms + 1.43 ms a word; the engine wrote these answers at 178. Two separately trained draft models (DBlaze, DFlash2-v3) are within 1% of each other in real chats, so training one further here was not started.
+
+Temperature in the coding test (`LEVELS=high@1.0+high@0.6 bench/level_agent.py`, stopped early): at 1.0 7 of 8 right, median 83 s, 15,000 tokens a task; at 0.6 6 of 9, median 31 s, 7,900 tokens. The tasks were not run equally often. On the hardest one (cron) 1.0 was right twice in 154 s on average, 0.6 wrong twice in 38 s. Too few to call; the setting stays at 1.0.

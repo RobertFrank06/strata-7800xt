@@ -32,6 +32,10 @@
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
 #define cudaMemcpy hipMemcpy
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaHostAlloc hipHostMalloc
+#define cudaHostAllocDefault hipHostMallocDefault
+#define cudaFreeHost hipHostFree
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemset hipMemset
@@ -79,6 +83,7 @@ struct DevW {            // a weight matrix [rows = out][cols = in] on the devic
     Kind kind = K_BF16;
     int rows = 0, cols = 0;
     bool is_q8 = false;  // #6470: stored as raw Q8_0 blocks (34 bytes per 32 weights), dequantized into d_q8_f16 before GEMM
+    void* host = nullptr;   // STRATA_VIT_STREAM: the matrix as stored, in pinned RAM; p is then a place on the card that every layer shares
 };
 
 struct DevLayer {
@@ -688,7 +693,25 @@ struct VitGpuImpl {
         lt_close();
 #endif
         for (void* p : allocs) (void) cudaFree(p);
+        for (void* p : hosts) (void) cudaFreeHost(p);
         if (blas) cublasDestroy(blas);
+    }
+    // STRATA_VIT_STREAM=1 (on by default on gfx1101, see VitGpu::load): the layers' matrices stay in pinned RAM and are copied to the card layer by
+    // layer, so the reader fits into the little memory an engine with a full expert cache leaves free.
+    bool stream = false;
+    uint16_t* slots[4] = {nullptr, nullptr, nullptr, nullptr};   // qkv, o, up, down
+    size_t slot_elems[4] = {0, 0, 0, 0};
+    std::vector<void*> hosts;
+    bool fetch(const DevLayer& L, std::string& err) {
+        for (const DevW* w : {&L.qkv, &L.o, &L.up, &L.down}) {
+            if (!w->host) continue;
+            const size_t n = (size_t) w->rows * (size_t) w->cols;
+            if (cudaMemcpyAsync(w->p, w->host, n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+            if (w->kind == K_HF) k_bf16_to_f16<<<blocks_for(n), 256>>>((uint16_t*) w->p, n);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string("copying a layer to the GPU failed: ") + cudaGetErrorString(e); return false; }
+        return true;
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -708,7 +731,7 @@ struct VitGpuImpl {
         if (!alloc(dst, h.size(), err, true)) return false;
         return cudaMemcpy(dst, h.data(), h.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess || (err = "GPU copy failed", false);
     }
-    bool upload_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err) {
+    bool upload_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err, int slot = -1) {
         const GgufTensorInfo* t = gg.tensor(name);
         if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
         w.cols = (int) t->ne[0];
@@ -760,6 +783,19 @@ struct VitGpuImpl {
                 const uint16_t u = bf ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
                 std::memcpy(&raw[i * 2], &u, 2);
             }
+        }
+        if (stream && slot >= 0 && (!slots[slot] || slot_elems[slot] == n)) {
+            void* h = nullptr;
+            if (cudaHostAlloc(&h, n * 2, cudaHostAllocDefault) == cudaSuccess) {
+                hosts.push_back(h);
+                std::memcpy(h, raw.data(), n * 2);
+                if (!slots[slot] && !alloc(slots[slot], n, err, true)) return false;
+                slot_elems[slot] = n;
+                w.host = h;
+                w.p = slots[slot];
+                return true;
+            }
+            (void) cudaGetLastError();   // no pinned RAM: this matrix stays on the card
         }
         uint16_t* dev = nullptr;
         if (!alloc(dev, n, err, true)) return false;
@@ -946,11 +982,18 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             m.hpa16 = m.hpa16_att = true;
             fa_default = p.warpSize == 32 && g.head_dim <= 96 && g.head_dim % 8 == 0;
         }
+        // gfx1101 (RX 7800 XT, Linux, Qwen4's reader, 1,150-token picture): 1,094 -> 320 ms with both, likeness to the CPU reader 0.999995.
+        // The weights are streamed there: 1.3 GiB beside an engine that fills the card would cost it hundreds of experts.
+        if (std::string(p.gcnArchName).rfind("gfx1101", 0) == 0) {
+            m.hpa16 = m.stream = true;
+            fa_default = p.warpSize == 32 && g.head_dim <= 96 && g.head_dim % 8 == 0;
+        }
         (void) hipGetLastError();
     }
 #endif
     m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), m.bf16_mode);
     if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
+    if (const char* e = std::getenv("STRATA_VIT_STREAM")) m.stream = std::atoi(e) != 0;
     m.trace = std::getenv("STRATA_TRACE") != nullptr;
     {
         const cudaError_t se = set_device_retrying(device);
@@ -1003,10 +1046,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         const std::string p = "v.blk." + std::to_string(il) + ".";
         if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
             !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
-            !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
-            !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
-            !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
-            !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err, 0) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
+            !m.upload_matrix(L.o, gg, p + "attn_out.weight", err, 1) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+            !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err, 2) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+            !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err, 3) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
             return false;
     }
     if (m.q8_scratch_elems > 0 && !m.alloc(m.d_q8_f16, m.q8_scratch_elems, err, true)) return false;
@@ -1089,6 +1132,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     const int R = m.kRows;
     uint16_t* const a16 = m.d_a;
     for (const DevLayer& L : m.layers) {
+        if (m.stream && !m.fetch(L, err)) return false;
         for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
             const int rows = std::min(R, N - r0);
             k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);

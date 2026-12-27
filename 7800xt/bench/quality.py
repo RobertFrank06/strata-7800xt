@@ -58,8 +58,8 @@ for arm in sys.argv[1:]:
             except OSError: pass
             time.sleep(1)
         import random
-        R=random.Random(5); Q=[]
-        for _ in range(32):
+        R=random.Random(int(os.environ.get('SEED','5'))); Q=[]
+        for _ in range(int(os.environ.get('SETS','32'))):
             a,b,c,d=R.randint(32,98),R.randint(12,98),R.randint(3,29),R.randint(100,900)
             Q.append((f"A warehouse starts with {a} full boxes of {b} pens each. {c} full boxes are removed, then {d} loose pens are added. How many pens are in the warehouse now?",(a-c)*b+d))
             Q.append((f"Compute ({a} * {b} + {d}) mod {c}.",(a*b+d)%c))

@@ -1145,6 +1145,22 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
     if (base && shared_state == nullptr && backing == PageBacking::NormalPages)
         place_arena_numa_slices(base, bytes, note);
 #endif
+#if defined(__linux__)
+    // STRATA_ARENA_POPULATE=N (off by default): N threads fault the pages in before the driver pins them.  amdgpu faults and clears an untouched
+    // region on one thread: 20 GB, huge pages, 7800 XT: 1,170 ms; four threads and then the registration: 515 ms.  A refusal is harmless.
+    if (const char* v = std::getenv("STRATA_ARENA_POPULATE"); base && v != nullptr && std::atoi(v) > 0 && shared_file.empty() && !arena_no_register()) {
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+        std::atomic<uint64_t> next{0};
+        std::vector<std::thread> touch;
+        uint8_t* const from = (uint8_t*) (((uintptr_t) base + 4095) & ~(uintptr_t) 4095);
+        const uint64_t all = (bytes - (uint64_t) (from - (uint8_t*) base)) & ~4095ull, step = 64ull << 20;
+        for (int i = 0; i < std::min(32, std::atoi(v)); ++i)
+            touch.emplace_back([&] { for (uint64_t o; (o = next.fetch_add(step)) < all;) if (madvise(from + o, (size_t) std::min(step, all - o), MADV_POPULATE_WRITE) != 0) return; });
+        for (auto& t : touch) t.join();
+    }
+#endif
     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
     // that has already been faulted in page by page is far more expensive to register and may fail outright.
     if (base && arena_no_register()) {

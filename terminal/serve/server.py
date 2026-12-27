@@ -7025,7 +7025,7 @@ class Service:
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
             return self.template.render(messages, tools=tools, **kwargs)
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            return qwen4_dialect.render(self.template, messages, tools, kwargs)
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -11926,6 +11926,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     split_joined_args(cfg)
+    if a.config and a.engine == "strata":
+        from serve import early_read
+        early_read.start(cfg)                           # opt-in: the model's files are asked from the drive while everything else sets itself up
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)

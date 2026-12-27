@@ -511,10 +511,14 @@ __device__ __forceinline__ hb16 bfrag(const uint16_t* p) {
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(hb16, w);
 }
+// STRATA_PF_KSPLIT (7800 XT, off by default): a short read has fewer blocks than the card has compute units (128 tokens: 3 blocks,
+// each walking all of K alone, so 64 and 640 tokens cost the same).  SPLIT: every block walks one of `segs` parts of K and leaves a
+// partial sum in `part` [segs][M][N]; kernel_ksum adds the parts in a fixed order.
+template <bool SPLIT>
 __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict__ X, int ldx,
                                                      const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
                                                      int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,
-                                                     int M, int K) {
+                                                     int M, int K, int segs, float* __restrict__ part) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
     constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) uint16_t sA[BM][LDK64];
@@ -522,7 +526,9 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
     const int N = nd + ni;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave & 1, wn = wave >> 1;
-    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, base = num_m * num_n;
+    const int seg = SPLIT ? (int) blockIdx.x / base : 0, b = SPLIT ? (int) blockIdx.x % base : (int) blockIdx.x;
+    const int kbeg = SPLIT ? K / segs * seg : 0, kend = SPLIT ? kbeg + K / segs : K;
     const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
     const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
     const int sr = tid >> 3, sq = tid & 7;
@@ -550,12 +556,12 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
-    load(0);
+    load(kbeg);
     store();
     __syncthreads();
     const int ar = 64 * wm + l16, br = WN * wn + l16;
-    for (int k0 = 0; k0 < K; k0 += BK64) {
-        const bool more = k0 + BK64 < K;
+    for (int k0 = kbeg; k0 < kend; k0 += BK64) {
+        const bool more = k0 + BK64 < kend;
         if (more) load(k0 + BK64);
 #pragma unroll
         for (int ks = 0; ks < BK64; ks += 16) {
@@ -587,12 +593,24 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
                 if (m < M) {
-                    if (n < nd) lo[(size_t) m * nd + n] = acc[i][j][e];
+                    if constexpr (SPLIT) part[((size_t) seg * M + m) * N + n] = acc[i][j][e];
+                    else if (n < nd) lo[(size_t) m * nd + n] = acc[i][j][e];
                     else inj[(size_t) m * ni + (n - nd)] = acc[i][j][e];
                 }
             }
         }
 #endif
+}
+
+__global__ void kernel_ksum(const float* __restrict__ part, int segs, int nd, int ni, float* __restrict__ lo, float* __restrict__ inj, int M) {
+    const int N = nd + ni, all = M * N;
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < all; i += (int) (gridDim.x * blockDim.x)) {
+        float s = part[i];
+        for (int g = 1; g < segs; ++g) s += part[(size_t) g * all + i];
+        const int m = i / N, n = i % N;
+        if (n < nd) lo[(size_t) m * nd + n] = s;
+        else inj[(size_t) m * ni + (n - nd)] = s;
+    }
 }
 
 // S23/S (STRATA_HCD_EXACT=1): the HC down projection (N 320, K 10240, BF16 in, FP32 out) bitwise equal to hipBLASLt
@@ -679,8 +697,19 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     if (!strata_wmma_gfx11_device()) return false;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
-    pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
-                                                                            lo, inj, (int) T, (int) K);
+    // STRATA_PF_KSPLIT=N: up to N blocks (one card, one prompt at a time: the partial sums are one buffer)
+    static const int most = [] { const char* v = std::getenv("STRATA_PF_KSPLIT"); return v ? std::min(256, std::max(0, std::atoi(v))) : 0; }();
+    static float* part = [] { void* q = nullptr; return most > 0 && hipMalloc(&q, (size_t) most * pfg::BM * 128 * sizeof(float)) == hipSuccess ? (float*) q : nullptr; }();
+    int segs = 1;
+    while (part && segs < 32 && grid * segs * 2 <= (unsigned) most && K % (64 * segs * 2) == 0) segs *= 2;
+    if (segs > 1) {
+        hipStream_t st = static_cast<hipStream_t>(stream);
+        pfg::kernel_hcdown<true><<<grid * segs, 256, 0, st>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo, inj, (int) T, (int) K, segs, part);
+        pfg::kernel_ksum<<<(unsigned) std::min<int64_t>(240, (T * (nd + ni) + 255) / 256), 256, 0, st>>>(part, segs, (int) nd, (int) ni, lo, inj, (int) T);
+        return hipGetLastError() == hipSuccess;
+    }
+    pfg::kernel_hcdown<false><<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
+                                                                            lo, inj, (int) T, (int) K, 1, nullptr);
     return hipGetLastError() == hipSuccess;
 }
 

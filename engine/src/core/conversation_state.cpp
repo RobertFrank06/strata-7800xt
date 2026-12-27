@@ -416,6 +416,28 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
+#if defined(STRATA_USE_HIP)
+    // STRATA_CKPT_PINNED=1 (one card, off by default): the GDN bytes go by DMA into one pinned buffer (62 MB: 2.5 ms instead of 7 into the
+    // vector's pageable pages), and from there into the vector on a background thread; conversation_checkpoint_join waits for it.
+    static const bool pinned_on = [] { const char* v = std::getenv("STRATA_CKPT_PINNED"); return v != nullptr && v[0] == '1'; }();
+    if (pinned_on && c.gdn.size() >= ((size_t) 1 << 20)) {
+        CkptAsync& a = ckpt_async();
+        std::lock_guard<std::mutex> lk(a.mu);
+        join_locked(a, nullptr);
+        if (a.host != nullptr && a.cap < c.gdn.size()) { (void) cudaFreeHost(a.host); a.host = nullptr; a.cap = 0; }
+        if (a.host == nullptr && cudaMallocHost(&a.host, c.gdn.size()) == cudaSuccess) a.cap = c.gdn.size();
+        (void) cudaGetLastError();
+        if (a.host != nullptr && copy(a.host, ss.gdn_state, c.gdn.size(), error)) {
+            a.dst = c.gdn.data();
+            a.pending = std::async(std::launch::async, [dst = c.gdn.data(), host = a.host, n = c.gdn.size()] {
+                conversation_detail::background_thread_placement();
+                std::memcpy(dst, host, n);
+                return cudaSuccess;
+            });
+            staged = true;
+        }
+    }
+#endif
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {

@@ -70,6 +70,20 @@ def template_kwargs(kwargs: dict) -> dict:
     return out
 
 
+def render(template, messages: list[dict], tools, kwargs: dict) -> str:
+    """The template rendered.  With `front_effort` (7800xt/pi/chat-front.ts) the first line of the prompt keeps that level, whatever the request's own
+    one is: the client wrote every later change as a system message where it happened, so the cached conversation stays.  Only the end differs then:
+    without thinking it is the template's empty thinking block."""
+    kw = dict(kwargs or {})
+    front = kw.pop("front_effort", None)
+    if front is None:
+        return template.render(messages, tools=tools, **template_kwargs(kw))
+    off = not thinking_enabled(template_kwargs(kw))
+    kw.pop("enable_thinking", None)
+    text = template.render(messages, tools=tools, **template_kwargs({**kw, "reasoning_effort": front}))
+    return text + "</think>" if off and text.endswith("<think>") else text
+
+
 def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}

@@ -1117,6 +1117,114 @@ __device__ __forceinline__ sel_f8 wmma_f16(const sel_h8& a, const sel_h8& b, con
 #endif
 }
 
+// ---- gfx11: the same scores from TWO fp16 halves of each operand (x = hi + lo to about 22 bits) and three products (hi*lo + lo*hi apart from hi*hi,
+// lo*lo dropped) instead of three bf16 parts and six.  QT tiles of 16 queries a block, 4 waves.  STRATA_SELECT_WMMA_F16=1.
+typedef _Float16 sel_h16 __attribute__((ext_vector_type(16)));
+#if STRATA_SEL_GFX11
+__device__ __forceinline__ sel_f8 wmma_f16_g11(const sel_h16& a, const sel_h16& b, const sel_f8& c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c); }
+#endif
+constexpr int WITER_F2 = 8;
+template <int QT>
+__global__ void __launch_bounds__(128) block_scores_wmma_f16x2_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t nq,
+                          int64_t max_blocks, int64_t reach, float* __restrict__ out) {
+#if STRATA_SEL_GFX11
+    __shared__ __align__(16) _Float16 sq[2][IDX_HEADS][QT * 16][IDX_DIM];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * QT * 16;
+    for (int i = t; i < QT * 16 * IDX_HEADS * (IDX_DIM / 8); i += 128) {
+        const int row = i / (IDX_DIM / 8), c8 = i % (IDX_DIM / 8), qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (q0 + qr < nq) {
+            const float4* qp = reinterpret_cast<const float4*>(q_idx + ((q0 + qr) * IDX_HEADS + h) * IDX_DIM + c8 * 8);
+            const float4 a = qp[0], b = qp[1];
+            x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w; x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+        }
+        sel_h8 hi, lo;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { hi[j] = (_Float16) x[j]; lo[j] = (_Float16) (x[j] - (float) hi[j]); }
+        const int off = (c8 ^ (qr & 7)) * 8;
+        *reinterpret_cast<sel_h8*>(&sq[0][h][qr][off]) = hi;
+        *reinterpret_cast<sel_h8*>(&sq[1][h][qr][off]) = lo;
+    }
+    int hi_nbid = 0, nb_q[QT];
+#pragma unroll
+    for (int u = 0; u < QT; ++u) {
+        const int64_t qi = q0 + u * 16 + l16;
+        nb_q[u] = qi < nq ? steps[qi * kStepCount + kStepNBid] : 0;
+        hi_nbid = max(hi_nbid, nb_q[u]);
+    }
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, o));
+    __syncthreads();
+    for (int it = 0; it < WITER_F2; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER_F2 + it) * 4 + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
+        const float4* kp = reinterpret_cast<const float4*>(pooled + (rv ? row : 0) * IDX_DIM);
+        sel_f8 acc[QT][IDX_HEADS], cor[QT][IDX_HEADS];
+#pragma unroll
+        for (int u = 0; u < QT; ++u)
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) acc[u][h] = cor[u][h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float4 nx[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) nx[j] = kp[j];
+#pragma unroll 1
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            float4 kv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { kv[j] = nx[j]; nx[j] = kp[min(kk + 1, IDX_DIM / 16 - 1) * 4 + j]; }
+            sel_h16 Ah, Al;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float4& f = kv[j / 4];
+                float x = (j & 3) == 0 ? f.x : (j & 3) == 1 ? f.y : (j & 3) == 2 ? f.z : f.w;
+                if (!rv) x = 0.0f;
+                Ah[j] = (_Float16) x; Al[j] = (_Float16) (x - (float) Ah[j]);
+            }
+            const int o0 = ((2 * kk) ^ (l16 & 7)) * 8, o1 = ((2 * kk + 1) ^ (l16 & 7)) * 8;
+#pragma unroll
+            for (int u = 0; u < QT; ++u) {
+                sel_h16 Bh[IDX_HEADS];
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    Bh[h].lo = *reinterpret_cast<const sel_h8*>(&sq[0][h][u * 16 + l16][o0]);
+                    Bh[h].hi = *reinterpret_cast<const sel_h8*>(&sq[0][h][u * 16 + l16][o1]);
+                    acc[u][h] = wmma_f16_g11(Ah, Bh[h], acc[u][h]);
+                }
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) cor[u][h] = wmma_f16_g11(Al, Bh[h], cor[u][h]);
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    sel_h16 Bl;
+                    Bl.lo = *reinterpret_cast<const sel_h8*>(&sq[1][h][u * 16 + l16][o0]);
+                    Bl.hi = *reinterpret_cast<const sel_h8*>(&sq[1][h][u * 16 + l16][o1]);
+                    cor[u][h] = wmma_f16_g11(Ah, Bl, cor[u][h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < QT; ++u) {
+            const int64_t qi = q0 + u * 16 + l16;
+            if (qi >= nq) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t b = b0 + SEL_ROW(i, g);
+                if (b >= nb_q[u] || b >= max_blocks) continue;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) { const float d = acc[u][h][i] + cor[u][h][i]; score += d > 0.0f ? d : 0.0f; }
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+#else
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+    __trap();
+#endif
+}
+
 constexpr int WQT_R97 = 32;
 constexpr int WITER_R97 = 8;
 
@@ -1358,6 +1466,15 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_f16_2s_r9700_kernel(
     (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
     __trap();
 #endif
+}
+
+bool sel_f16x2_on() {   // STRATA_SELECT_WMMA_F16=1, gfx11 only
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SELECT_WMMA_F16");
+        cudaDeviceProp p; int d = 0;
+        return v != nullptr && v[0] == '1' && cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+    }();
+    return on;
 }
 
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
@@ -4486,6 +4603,10 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             const int64_t per = (int64_t) 4 * WITER_R97 * 16;
             const dim3 grid((unsigned) ((nq + WQT - 1) / WQT), (unsigned) ((reach + per - 1) / per));
             block_scores_wmma_f16_2s_r9700_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else if (sel_f16x2_on()) {
+            const int64_t per = (int64_t) 4 * WITER_F2 * 16;
+            const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
+            block_scores_wmma_f16x2_kernel<1><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
         } else {
             const int64_t per = (int64_t) 4 * WITER * 16;
             const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
@@ -5352,6 +5473,14 @@ void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, con
     }
 #endif
 #if defined(__HIPCC__)
+    // STRATA_TOPK_PF=1: the prompt path takes the wide v2 kernel from 7,168 blocks on (checked on a 7800 XT: the same ids as the wide kernel)
+    static const bool topk_pf = [] { const char* e = std::getenv("STRATA_TOPK_PF"); return e != nullptr && e[0] == '1'; }();
+    if (topk_pf && counted && reach >= 7168) {
+        block_topk_wide_v2_kernel<<<(unsigned) nq, W2_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (prompt): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     // STRATA_TOPK_DEC (test): the kernel of a decode window, whose graph knows only the context's capacity.  2: the wide v2 kernel; 3: the register kernel (contexts to TK_T * TK_PER_MAX blocks only)
     static const int topk_dec = [] { const char* e = std::getenv("STRATA_TOPK_DEC"); return e ? std::atoi(e) : 0; }();
     if (topk_dec != 0 && active_blocks <= 0 && nq <= 16) {

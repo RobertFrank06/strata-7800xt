@@ -1,0 +1,355 @@
+--- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -5419,14 +5419,17 @@
+ // same masking and softmax) with ~1.7x-2.0x fewer K/V loads and WMMA ops across 4K..128K!
+ struct alignas(16) SmemWQ2 {
+     float part[4][16][WCH + 1];
+-    float p[16][WCH + 1];
+-    int8_t v[4][WCH][72];
++    float p[16][STRATA_PA_GFX11 ? WCH : WCH + 1];
++    alignas(16) int8_t v[4][WCH][STRATA_PA_GFX11 ? 80 : 72];
+     float vs[4][WCH];
++#if !STRATA_PA_GFX11
+     uint8_t valid[WCH];
++#endif
+     float qmax[2][4];
+     float alpha[16];
+     float lsum[16];
+     float mrow[16];
++#if !STRATA_PA_GFX11
+     int32_t ucell[2][WCH];
+     int32_t sA[WCH];
+     int32_t sB[WCH];
+@@ -5434,8 +5437,93 @@
+     uint8_t uflg[96];
+     uint32_t um0[2], um1[2];
+     int32_t ulen[2];
++#endif
+ };
+ 
++// STRATA_PA_Q2 on gfx11: the union of two neighbouring queries' cell lists, made once a pair before the attention and written over their
++// two rows of `ids`: [0] the number of blocks U, then U ascending entries block << 8 | the second query's cells << 4 | the first one's
++constexpr int PQ_T = 256, PQ_MAXB = 640, PQ_CH = 72;   // blocks a query (the selection keeps 512 whole blocks, a cut one and the tail)
++__global__ void __launch_bounds__(PQ_T) pa_pair_union_kernel(int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int n_q, int cap) {
++#if STRATA_PA_WMMA && STRATA_PA_GFX11
++    __shared__ int32_t E[2][PQ_MAXB];
++    __shared__ int32_t cnt[2][PQ_CH + 1];
++    const int qi = 2 * (int) blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
++    int32_t* row = ids + (size_t) qi * cap;
++    int n[2] = {steps[(size_t) qi * kStepCount + kStepWidth], qi + 1 < n_q ? steps[(size_t) (qi + 1) * kStepCount + kStepWidth] : 0};
++    int e[2][PQ_CH / 8];
++    if (n[0] > 32 * PQ_CH || n[1] > 32 * PQ_CH) __builtin_trap();
++#pragma unroll
++    for (int l = 0; l < 2; ++l)
++        for (int k = 0; k < PQ_CH / 8; ++k) {   // a block's first cell makes its entry
++            const int c = w + 8 * k, i = 32 * c + lane;
++            const int32_t* x = row + (size_t) l * cap;
++            int v = -1;
++            if (i < n[l]) {
++                const int a = x[i], b = a >> 2;
++                if (i == 0 || (x[i - 1] >> 2) != b) {
++                    int m = 1 << (a & 3);
++                    for (int j = 1; j < 4 && i + j < n[l]; ++j) { const int y = x[i + j]; if ((y >> 2) == b) m |= 1 << (y & 3); }
++                    v = b << 4 | m;
++                }
++            }
++            e[l][k] = v;
++            const int pc = __popc(__ballot_sync(0xffffffffu, v >= 0));
++            if (lane == 0) cnt[l][c] = pc;
++        }
++    __syncthreads();
++    if (t < 2) { int a = 0; for (int c = 0; c <= PQ_CH; ++c) { const int v = c < PQ_CH ? cnt[t][c] : 0; cnt[t][c] = a; a += v; } }
++    __syncthreads();
++    const int nb[2] = {cnt[0][PQ_CH], cnt[1][PQ_CH]};
++    if (nb[0] > PQ_MAXB || nb[1] > PQ_MAXB) __builtin_trap();
++#pragma unroll
++    for (int l = 0; l < 2; ++l)
++        for (int k = 0; k < PQ_CH / 8; ++k) {
++            const uint32_t m = __ballot_sync(0xffffffffu, e[l][k] >= 0);
++            if (e[l][k] >= 0) E[l][cnt[l][w + 8 * k] + __popc(m & ((1u << lane) - 1u))] = e[l][k];
++        }
++    __syncthreads();
++    constexpr int PER = (PQ_MAXB + PQ_T - 1) / PQ_T, MC = PER * 8;
++    int lb[2][PER], hit[2][PER];
++#pragma unroll
++    for (int l = 0; l < 2; ++l)
++        for (int k = 0; k < PER; ++k) {
++            const int i = t + PQ_T * k;
++            int lo = 0, h = 0;
++            if (i < nb[l]) {
++                const int b = E[l][i] >> 4;
++                int hi = nb[l ^ 1];
++                while (lo < hi) { const int mid = (lo + hi) >> 1; if ((E[l ^ 1][mid] >> 4) < b) lo = mid + 1; else hi = mid; }
++                if (lo < nb[l ^ 1] && (E[l ^ 1][lo] >> 4) == b) h = E[l ^ 1][lo] & 15;
++            }
++            lb[l][k] = lo; hit[l][k] = h;
++        }
++    __syncthreads();
++#pragma unroll
++    for (int l = 0; l < 2; ++l)
++        for (int k = 0; k < PER; ++k) {
++            const int pc = __popc(__ballot_sync(0xffffffffu, hit[l][k] != 0));
++            if (lane == 0) cnt[l][w + 8 * k] = pc;
++        }
++    __syncthreads();
++    if (t < 2) { int a = 0; for (int c = 0; c <= MC; ++c) { const int v = c < MC ? cnt[t][c] : 0; cnt[t][c] = a; a += v; } }
++    __syncthreads();
++#pragma unroll
++    for (int l = 0; l < 2; ++l)
++        for (int k = 0; k < PER; ++k) {
++            const uint32_t m = __ballot_sync(0xffffffffu, hit[l][k] != 0);
++            const int i = t + PQ_T * k;
++            if (i >= nb[l] || (l == 1 && hit[l][k] != 0)) continue;
++            const int pos = i + lb[l][k] - cnt[l][w + 8 * k] - __popc(m & ((1u << lane) - 1u));
++            const int v = E[l][i], own = v & 15;
++            row[1 + pos] = (v >> 4) << 8 | (l == 0 ? own | hit[l][k] << 4 : own << 4);
++        }
++    if (t == 0) row[0] = nb[0] + nb[1] - cnt[0][MC];
++#else
++    (void) ids; (void) steps; (void) n_q; (void) cap;
++    __builtin_trap();
++#endif
++}
++
+ template <bool SPLIT, bool GATE>
+ __global__ void __launch_bounds__(THREADS)
+ prompt_attn_wmma_q2_r9700_kernel(const float* __restrict__ q, QsaAttnPools p,
+@@ -5443,7 +5531,7 @@
+                                  int n_q, int n_kv_heads, int page_size, float scale_log2,
+                                  float* __restrict__ attn, int cap,
+                                  const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16) {
+-#if STRATA_PA_WMMA && !STRATA_PA_GFX11
++#if STRATA_PA_WMMA
+     if constexpr (G != 8) { return; }   // Qwen4 (G == 8) only: the dispatch checks G == 8, so other geometries compile it but never launch it
+     __shared__ SmemWQ2 S;
+     const int qi0 = 2 * (int) blockIdx.x;
+@@ -5455,8 +5543,10 @@
+     const float* q1 = has_q1 ? (q + (size_t) qi1 * n_head * HD + (size_t) kvh * G * HD) : q0;
+     const int32_t* ids0 = ids + (size_t) qi0 * cap;
+     const int32_t* ids1 = has_q1 ? (ids + (size_t) qi1 * cap) : ids0;
++#if !STRATA_PA_GFX11
+     const int n0 = __ldg(steps + (size_t) qi0 * kStepCount + kStepWidth);
+     const int n1 = has_q1 ? __ldg(steps + (size_t) qi1 * kStepCount + kStepWidth) : 0;
++#endif
+ 
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+     const int col = lane & 15, half = lane >> 4;
+@@ -5517,6 +5607,7 @@
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ 
++#if !STRATA_PA_GFX11
+     // Dense-causal fast path: when both queries attend to contiguous [0..n-1] (e.g. 4K / early chunks), zero ids loads!
+     const bool dense_causal = (n0 > 0) && (!has_q1 || n1 > 0) &&
+                               (__ldg(ids0) == 0 && __ldg(ids0 + n0 - 1) == n0 - 1) &&
+@@ -5605,6 +5696,7 @@
+         }
+     };
+ 
++#endif
+     struct Q2Chunk {
+         long long row;
+         uint4 v[4];
+@@ -5614,6 +5706,26 @@
+     const bool ps_pow2 = (page_size > 0) && ((page_size & (page_size - 1)) == 0);
+     const int ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
+     const int ps_mask = page_size - 1;
++#if STRATA_PA_GFX11
++    const int n_blocks = __ldg(ids0);
++    struct Q2Row { long long row; uint32_t um0, um1; };
++    // chunk ci: eight blocks of the pair's list, this lane's cell and which query keeps each of the 32
++    auto row_of = [&](int ci) -> Q2Row {
++        const int b = 8 * ci + (lane >> 2), sub4 = lane & 3;
++        const int en = b < n_blocks ? __ldg(ids0 + 1 + b) : 0;
++        long long row = -1;
++        if (((en >> sub4) & 0x11) != 0) {
++            const int cell = (en >> 8) * 4 + sub4;
++            const int pg_idx = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
++            const int pg_off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
++            const long long page = (long long) __ldg(p.page_table + pg_idx);
++            if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + pg_off;
++        }
++        return Q2Row{row, __ballot_sync(0xffffffffu, row >= 0 && ((en >> sub4) & 1) != 0),
++                     __ballot_sync(0xffffffffu, row >= 0 && ((en >> (4 + sub4)) & 1) != 0)};
++    };
++    auto fetch_slot = [&](long long row, Q2Chunk& d) {
++#else
+     auto fetch_slot = [&](int sl, int ulen, Q2Chunk& d) {
+         long long row = -1;
+         if (lane < ulen) {
+@@ -5623,6 +5735,7 @@
+             const long long page = (long long) __ldg(p.page_table + pg_idx);
+             if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + pg_off;
+         }
++#endif
+         d.row = row;
+         d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
+         d.vsc = 0.0f;
+@@ -5636,6 +5749,13 @@
+             const long long rr = __shfl(row, nt * 16 + col);
+             d.ksc[nt] = 0.0f;
+             if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
++#if STRATA_PA_GFX11
++#pragma unroll
++            for (int kk = 0; kk < 4; ++kk) {
++                const uint4 kv = rr >= 0 ? __ldg(reinterpret_cast<const uint4*>(p.k_q + rr * HD + dim0 + kk * 16)) : make_uint4(0, 0, 0, 0);
++                d.kx[nt][kk][0] = kv.x; d.kx[nt][kk][1] = kv.y; d.kx[nt][kk][2] = kv.z; d.kx[nt][kk][3] = kv.w;
++            }
++#else
+             const uint4* kbase = rr >= 0 ? reinterpret_cast<const uint4*>(p.k_q + rr * HD + dim0 + half * 16) : nullptr;
+             const uint4 v0 = kbase ? __ldg(kbase + 0) : make_uint4(0, 0, 0, 0);
+             const uint4 v1 = kbase ? __ldg(kbase + 2) : make_uint4(0, 0, 0, 0);
+@@ -5647,9 +5767,21 @@
+             d.kx[nt][1][0] = half == 0 ? s0x : v0.z; d.kx[nt][1][1] = half == 0 ? s0y : v0.w;
+             d.kx[nt][2][0] = half == 0 ? v1.x : s1x; d.kx[nt][2][1] = half == 0 ? v1.y : s1y;
+             d.kx[nt][3][0] = half == 0 ? s1x : v1.z; d.kx[nt][3][1] = half == 0 ? s1y : v1.w;
++#endif
+         }
+     };
+ 
++#if STRATA_PA_GFX11
++    const int n_chunks = (n_blocks + 7) / 8;
++    Q2Row now = row_of(0);
++    Q2Chunk cur;
++    if (n_chunks > 0) fetch_slot(now.row, cur);
++    for (int ci = 0; ci < n_chunks; ++ci) {
++        const Q2Row nxt = row_of(ci + 1);
++        Q2Chunk nx;
++        fetch_slot(nxt.row, nx);   // the next chunk's reads run while this one computes
++        {
++#else
+     int slot = 0;
+     merge_slot(0);
+     pa_lds_barrier();
+@@ -5659,21 +5791,43 @@
+         {
+             Q2Chunk cur;
+             fetch_slot(slot, cur_ulen, cur);
++#endif
+             {
++#if STRATA_PA_GFX11
++                // turned while staged (the TR == 3 form of the one-query kernel): dword c4 of row d holds the codes of cells 4 c4 .. 4 c4 + 3
++                const int c4 = lane >> 2, sub4 = lane & 3;
++                const uint32_t s_lo = (uint32_t) sub4 | ((uint32_t) (4 + sub4) << 8);
++                uint32_t* vt = reinterpret_cast<uint32_t*>(&S.v[warp][0][0]);
++#pragma unroll
++                for (int dw = 0; dw < 16; ++dw) {
++                    const uint4 v4 = cur.v[dw >> 2];
++                    const uint32_t w = (dw & 3) == 0 ? v4.x : (dw & 3) == 1 ? v4.y : (dw & 3) == 2 ? v4.z : v4.w;
++                    const uint32_t w0 = pa_quad<0>(w), w1 = pa_quad<1>(w), w2 = pa_quad<2>(w), w3 = pa_quad<3>(w);
++                    const uint32_t p01 = __builtin_amdgcn_perm(w1, w0, s_lo), p23 = __builtin_amdgcn_perm(w3, w2, s_lo);
++                    vt[(4 * dw + sub4) * 10 + c4] = __builtin_amdgcn_perm(p23, p01, 0x05040100u);
++                }
++#else
+                 uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][lane][0]);
+                 dst[0] = make_uint2(cur.v[0].x, cur.v[0].y); dst[1] = make_uint2(cur.v[0].z, cur.v[0].w);
+                 dst[2] = make_uint2(cur.v[1].x, cur.v[1].y); dst[3] = make_uint2(cur.v[1].z, cur.v[1].w);
+                 dst[4] = make_uint2(cur.v[2].x, cur.v[2].y); dst[5] = make_uint2(cur.v[2].z, cur.v[2].w);
+                 dst[6] = make_uint2(cur.v[3].x, cur.v[3].y); dst[7] = make_uint2(cur.v[3].z, cur.v[3].w);
++#endif
+                 S.vs[warp][lane] = cur.vsc;
++#if !STRATA_PA_GFX11
+                 if (warp == 0) S.valid[lane] = cur.row >= 0;
++#endif
+             }
+ #pragma unroll
+             for (int nt = 0; nt < 2; ++nt) {
+                 wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+ #pragma unroll
+                 for (int kk = 0; kk < 4; ++kk) {
++                    #if STRATA_PA_GFX11
++                    const wh8 b = i8_to_h_pk(cur.kx[nt][kk]);
++#else
+                     const wh8 b = i8_to_h(cur.kx[nt][kk]);
++#endif
+                     s = wmma_f16(qh[kk], b, s);
+                     if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                 }
+@@ -5681,22 +5835,34 @@
+                 for (int i = 0; i < 8; ++i) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cur.ksc[nt];
+             }
+         }
++#if STRATA_PA_GFX11
++        __syncthreads();
++#else
+         const int next = slot ^ 1;
+         merge_slot(next);
+         pa_lds_barrier();
+         const int next_ulen = S.ulen[next];
++#endif
+ 
+         // Online softmax across ALL 16 rows (rows 0..7 = qi0, rows 8..15 = qi1), 8 threads/row
+         {
+             const int r = t >> 3, sub = t & 7;
+             const bool is_q1 = r >= 8;
++#if STRATA_PA_GFX11
++            const uint32_t um = is_q1 ? now.um1 : now.um0;
++#else
+             const uint32_t um = is_q1 ? S.um1[slot] : S.um0[slot];
++#endif
+             const float qdn = is_q1 ? qdown1 : qdown0;
+             float x[4], mx = -INFINITY;
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+                 const int c = sub * 4 + j;
++#if STRATA_PA_GFX11
++                const bool ok = ((um >> c) & 1u) != 0u;
++#else
+                 const bool ok = S.valid[c] && (((um >> c) & 1u) != 0u);
++#endif
+                 x[j] = ok ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdn
+                           : -INFINITY;
+                 mx = fmaxf(mx, x[j]);
+@@ -5746,8 +5912,15 @@
+                 for (int j = 0; j < 4; ++j) {
+                     const int d = j * 16 + col;
+                     wh8 b;
++#if STRATA_PA_GFX11
++                    const uint32_t* vt = reinterpret_cast<const uint32_t*>(&S.v[warp][0][0]) + d * 10 + 4 * ks;
++                    const uint2 v0 = *reinterpret_cast<const uint2*>(vt), v1 = *reinterpret_cast<const uint2*>(vt + 2);
++                    const uint32_t vx[4] = {v0.x, v0.y, v1.x, v1.y};
++                    b = i8_to_h_pk(vx);
++#else
+ #pragma unroll
+                     for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
++#endif
+                     tmp[j] = wmma_f16(ah, b, tmp[j]);
+                     if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                 }
+@@ -5760,8 +5933,13 @@
+ #pragma unroll
+                 for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(acc[j][i], a[i], tmp[j][i] * vdown);
+         }
++#if STRATA_PA_GFX11
++        now = nxt;
++        cur = nx;
++#else
+         slot = next;
+         cur_ulen = next_ulen;
++#endif
+     }
+ 
+     float inv[8];
+@@ -6335,6 +6513,13 @@
+         if (hipGetDevice(&dev) == hipSuccess) r9700_q2 = strata::core::r9700_pf_fast(dev);
+         else (void) hipGetLastError();
+     }
++    // STRATA_PA_Q2=1: two neighbouring queries share a matrix tile and one walk over the union of their cells, on a gfx11 card
++    static const bool pa_q2_env = [] { const char* e = std::getenv("STRATA_PA_Q2"); return e != nullptr && e[0] == '1'; }();
++    if (pa_q2_env && G == 8 && n_q >= 2) {
++        int dev = 0;
++        if (hipGetDevice(&dev) == hipSuccess) r9700_q2 = r9700_q2 || hip_wmma_arch(dev) == 1;
++        else (void) hipGetLastError();
++    }
+     static const bool r9700_pa_iu8_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PA_IU8", false);
+     static const bool r9700_pa_iu8_qsplit = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PA_IU8_QSPLIT", false);
+     static const bool r9700_pa_bf16_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
+@@ -6386,6 +6571,8 @@
+         }
+         if (r9700_q2) {
+             const dim3 grid2((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
++            if (pa_q2_env)   // the pair lists replace the queries' lists in place: nothing reads those after the attention
++                pa_pair_union_kernel<<<(unsigned) ((nb + 1) / 2), PQ_T, 0, st>>>(const_cast<int32_t*>(idq), stq, (int) nb, (int) cap);
+             if (gate_qf != nullptr) {
+                 const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
+                 uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;

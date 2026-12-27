@@ -73,6 +73,7 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>   // host_statistics64: the available memory
 #endif
+#include <sys/uio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -6977,7 +6978,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            std::atomic<uint8_t>* layer_done) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -7114,6 +7116,30 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
+#if defined(__linux__)
+                // STRATA_ARENA_SCATTER=1 (off by default): the kernel puts each expert's piece at its place in the arena, without the buffer in between
+                static const bool scatter = [] { const char* v = std::getenv("STRATA_ARENA_SCATTER"); return v != nullptr && v[0] == '1'; }();
+                if (scatter) {
+                    for (uint64_t done = 0; done < total; done += chunk) {
+                        const uint64_t n = std::min<uint64_t>(chunk, total - done);
+                        iovec io[16];
+                        int cnt = 0;
+                        for (; (uint64_t) cnt < n / per[r]; ++cnt)
+                            io[cnt] = {dst + dst_blob(l, (int64_t) (done / per[r]) + cnt) + at[r], (size_t) per[r]};
+                        uint64_t got = 0;
+                        for (iovec* p = io; got < n;) {
+                            const ssize_t k = ::preadv(fileno(f), p, (int) (io + cnt - p), (off_t) (src + done + got));
+                            if (k < 0 && errno == EINTR) continue;
+                            if (k <= 0) { bad = true; return; }
+                            got += (uint64_t) k;
+                            size_t left = (size_t) k;   // a short read: go on inside the piece it stopped in
+                            while (left > 0 && left >= p->iov_len) { left -= p->iov_len; ++p; }
+                            if (left > 0) { p->iov_base = (uint8_t*) p->iov_base + left; p->iov_len -= left; }
+                        }
+                    }
+                    continue;
+                }
+#endif
                 buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
                     const uint64_t n = std::min<uint64_t>(chunk, total - done);
@@ -7126,6 +7152,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     }
                 }
             }
+            if (layer_done != nullptr) layer_done[l].store(1, std::memory_order_release);
         }
     };
     std::vector<std::thread> pool;
@@ -7552,6 +7579,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
+    } else if (const char* late = std::getenv("STRATA_ARENA_LATE");
+               late != nullptr && late[0] == '1' && from_gguf && !unbuffered && !deferred && arena_state == nullptr && !arena_mmap &&
+               std::getenv("STRATA_VERIFY_ARENA") == nullptr) {
+        late_ = std::make_unique<Late>();
+        late_->done = std::make_unique<std::atomic<uint8_t>[]>((size_t) n_layers);
+        for (int64_t l = 0; l < n_layers; ++l) late_->done[(size_t) l].store(0, std::memory_order_relaxed);
+        late_->reader = std::thread([this, t = late_.get(), dst = a->data(), readers, n_layers, &lay] {
+            t->st = load_experts_gguf(gguf_, dst, lay, readers, false, nullptr, padded_ ? &pad_ : nullptr, t->done.get());
+            for (int64_t l = 0; l < n_layers; ++l) {   // a failed read must not leave anybody waiting: finish_load refuses the start
+                uint8_t none = 0;
+                (void) t->done[(size_t) l].compare_exchange_strong(none, 2, std::memory_order_acq_rel);
+            }
+        });
+        st.ok = true;
+        st.bytes = want;
     } else if (from_gguf) {
         st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
     } else {
@@ -7661,7 +7703,31 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     return true;
 }
 
+void ArenaExpertSource::wait_layer(int64_t layer) const {
+    if (late_ == nullptr || layer < 0) return;
+    while (late_->done[(size_t) layer].load(std::memory_order_acquire) == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
+bool ArenaExpertSource::finish_load(std::string& err) {
+    if (late_ == nullptr) return true;
+    if (late_->reader.joinable()) late_->reader.join();
+    const LoadStats st = late_->st;
+    late_.reset();
+    const uint64_t want = strata::kernels::cpu::expert_layout().total;
+    if (!st.ok || st.bytes != want) {
+        err = "ArenaExpertSource: the expert load was refused: " + (st.error.empty() ? std::string("short read") : st.error);
+        return false;
+    }
+    gib_per_s_ = st.gib_per_second();
+    load_seconds_ = st.seconds;
+    load_read_s_ = st.read_seconds;
+    load_copy_s_ = st.copy_seconds;
+    return true;
+}
+
 void ArenaExpertSource::close() {
+    if (late_ != nullptr && late_->reader.joinable()) late_->reader.join();   // the readers write into the arena freed below
+    late_.reset();
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif
@@ -7738,6 +7804,7 @@ bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    wait_layer(layer);
     if (ranges_) {   // pin by need: the range's device base + the blob's offset inside it
         if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
         const auto& rl = strata::kernels::cpu::expert_layout();
@@ -7759,6 +7826,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);
+    wait_layer(layer);
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
     return base_ + arena_off(layer, expert);
@@ -7768,6 +7836,7 @@ const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
+    wait_layer(layer);
     return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
 }
 

@@ -757,6 +757,24 @@ bool pipe_byield_nodrain_env() {
 // the part's last windows and a window of the last token alone.  A row computes what it computes in any window while
 // every expert is in VRAM, and row T-1 is the first window's position with its history and its Philox draw, so the
 // token and the state are the same; the rows before it commit as the prompt windows commit them
+/// STRATA_REFILL_LATE=N (with STRATA_MERGE_FIRST, off by default): a loan of up to N slots is given back WHILE the first window runs: the copies go out on
+/// their own stream, the CPU computes what that window misses, and the slots count as resident again right after it.
+int refill_late_slots() {
+    static const int v = [] {
+        const char* e = ::strata::program::RuntimeConfig::value("STRATA_REFILL_LATE");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    return v;
+}
+/// STRATA_MERGE_FIRST=1 (off by default): the same in a normal chat - the last prompt tokens behind the turn checkpoint (the template's few tokens before
+/// the answer) and the last prompt token in one window, so the first token comes one window earlier.  Not with a token mask or penalties.
+bool merge_first_env() {
+    static const bool on = [] {
+        const char* v = ::strata::program::RuntimeConfig::value("STRATA_MERGE_FIRST");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
 bool admit_merge_first_env() {
     static const bool on = [] {
         const char* v = ::strata::program::RuntimeConfig::value("STRATA_ADMIT_MERGE_FIRST");
@@ -11788,7 +11806,9 @@ int main(int argc, char** argv) {
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
-        const int arena_threads = o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
+        // STRATA_ARENA_THREADS=N: threads that read the experts into RAM at the start (6)
+        const int arena_env = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ARENA_THREADS"); return v ? std::atoi(v) : 0; }();
+        const int arena_threads = arena_env > 0 ? std::min(64, arena_env) : o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_threads, err, pin_limit,
                                              o.shared_expert_arena);
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
@@ -11859,7 +11879,8 @@ int main(int argc, char** argv) {
         if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
             std::fprintf(stderr, "strata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
         std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
-        std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
+        if (arena_src.loading()) std::fprintf(stderr, "strata generate: STRATA_ARENA_LATE: the experts are read while the start goes on\n");
+        else std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
 #if defined(__linux__)
@@ -12932,6 +12953,14 @@ int main(int argc, char** argv) {
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
     int64_t prefilled = 0;
+    // STRATA_ARENA_LATE: whatever way this start takes, the arena is whole when the fill is over (called at the end of the fill, or in its place)
+    auto arena_whole = [&]() -> bool {
+        if (!arena_src.loading()) return true;
+        if (!arena_src.finish_load(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return false; }
+        std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
+                     (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024), arena_src.load_gib_per_second());
+        return true;
+    };
     // STRATA_UNIFIED_STARTUP: the fill's per-layer flag, clock and bytes live here - not inside the fill block
     // below - because the unified startup pass fills the slots later (at the complement's region pass, one
     // whole-layer read feeding the GPU cache and the RAM arena at once) and prints the "pre-filled" line there.
@@ -12967,6 +12996,7 @@ int main(int argc, char** argv) {
                      o.expert_cache_per_layer ? "per-layer " : "",
                      (long long) xcache.slots(), profile.size());
     }
+    if ((profile.empty() || srcp == nullptr) && !arena_whole()) return 1;
     if (!profile.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
@@ -12998,6 +13028,9 @@ int main(int argc, char** argv) {
         bool fill_used_queued = false;
         const bool queue_start = resolved_policy.memory.queued_upload(srcp==&arena_src, native_pack,
                                     nib::any_on(), multi_gpu, want, xcache.slots());
+        // STRATA_FILL_QUEUED=1 (off by default): an expert whose blob is pinned goes out as a queued copy straight from the arena also when only a part of
+        // the experts fits the card; the blocking copy goes through a staging buffer, for memory that is not pinned.  7800 XT, PCIe 4.0 x16: see experiments/README.md
+        static const bool fill_pinned_queued = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_FILL_QUEUED"); return v != nullptr && std::atoi(v) != 0; }();
         int queued = 0, blocked = 0, waits = 0;
         // Synchronize pending copies on every exit, before the arena can be freed.
         struct Drain {
@@ -13187,7 +13220,51 @@ int main(int argc, char** argv) {
                 free_wave_bufs();
             }
         }
-        for (int64_t i = 0; i < want && !wave_fill && !unified_fill; ++i) {
+#if defined(STRATA_HAVE_Q4S)
+        // STRATA_ARENA_LATE: the reader threads still fill the arena.  Slots are sized by position, so every pair is admitted in rank order first;
+        // then each layer goes to the card as soon as it is in the arena.
+        const bool late_fill = srcp == &arena_src && arena_src.loading() && fill_pinned_queued && !per_layer && !nib::any_on() && !fill_lay.sk;
+        if (late_fill) {
+            std::vector<std::vector<int32_t>> todo((size_t) g.n_layers);
+            for (int64_t i = 0; i < want; ++i) {
+                if (xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second) == strata::core::kNotResident) break;
+                todo[(size_t) profile[(size_t) i].first].push_back(profile[(size_t) i].second);
+            }
+            std::vector<uint8_t> sent((size_t) g.n_layers, 0);
+            for (int64_t left = g.n_layers; left > 0;) {
+                bool any = false;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (sent[(size_t) l] || !arena_src.layer_loaded(l)) continue;
+                    sent[(size_t) l] = 1; any = true; --left;
+                    for (const int32_t e : todo[(size_t) l]) {
+                        const int32_t slot = xcache.slot_of((int32_t) l, e);
+                        const uint8_t* b = srcp->blob_stable(l, e);
+                        const int64_t eb = (int64_t) fill_lay.blob_bytes(l, e);
+                        const bool q = srcp->pinned(l, e);
+                        if (slot == strata::core::kNotResident || b == nullptr ||
+                            !(q ? xcache.fill_slot_queued(slot, b, err, eb) : xcache.fill_slot_blocking(slot, b, err, eb))) {
+                            std::fprintf(stderr, "strata generate: the profile fill failed at layer %lld expert %d: %s\n", (long long) l, (int) e, err.c_str());
+                            return 1;
+                        }
+                        fill_bytes += (uint64_t) eb;
+                        ++prefilled;
+                        if (!q) { ++blocked; continue; }
+                        srcp->note_async_read(b, nullptr);
+                        fill_used_queued = true;
+                        if (++queued % 128 == 0) {
+                            ++waits;
+                            if (!xcache.sync_queued(err)) return 1;
+                            fill_used_queued = false;
+                        }
+                    }
+                }
+                if (!any && left > 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+#else
+        const bool late_fill = false;
+#endif
+        for (int64_t i = 0; i < want && !wave_fill && !unified_fill && !late_fill; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
@@ -13219,7 +13296,7 @@ int main(int argc, char** argv) {
                 fill_used_queued = true;
             } else {
                 const uint8_t* b = srcp->blob_stable(fl, fe);
-                if (queue_start && b != nullptr && !nib_pair) {
+                if ((queue_start || (fill_pinned_queued && srcp->pinned(fl, fe))) && b != nullptr && !nib_pair) {
                     fill_used_queued = true;
                     if (!xcache.fill_slot_queued(slot,b,err,eb)) {
                         std::fprintf(stderr, "startup transfer failed at %lld %s\n",(long long)i,err.c_str());
@@ -13262,6 +13339,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_EXPERT_NIBBLE: CUDA0: %s\n", err.c_str());
             return 1;
         }
+        if (!arena_whole()) return 1;
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
 #if defined(STRATA_HAVE_Q4S)
         waits += int(fill_used_queued);
@@ -13283,6 +13361,30 @@ int main(int argc, char** argv) {
                 seen[slot]=true;
             }
             std::fprintf(stderr, "startup verified=10240\n");
+        }
+#endif
+#if defined(STRATA_HAVE_Q4S)
+        // STRATA_FILL_VERIFY=1 (tests; about 10 s): every filled slot read back and compared with the arena, and a checksum of all experts in the arena
+        if (const char* v = std::getenv("STRATA_FILL_VERIFY"); v != nullptr && v[0] == '1' && srcp == &arena_src && !nib::any_on()) {
+            int64_t good = 0;
+            for (int64_t i = 0; i < want; ++i) {
+                const auto [l, e] = profile[(size_t) i];
+                const int32_t slot = xcache.slot_of(l, e);
+                if (slot == strata::core::kNotResident) continue;
+                if (!xcache.verify_slot(slot, srcp->blob_stable(l, e), err, (int64_t) fill_lay.blob_bytes(l, e))) {
+                    std::fprintf(stderr, "strata generate: STRATA_FILL_VERIFY: layer %d expert %d: %s\n", (int) l, (int) e, err.c_str());
+                    return 1;
+                }
+                ++good;
+            }
+            uint64_t h = 1469598103934665603ull;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const uint8_t* b = arena_src.blob_at(l, e);
+                    const uint64_t n = fill_lay.blob_bytes(l, e);
+                    for (uint64_t k = 0; k + 8 <= n; k += 8) { uint64_t w; std::memcpy(&w, b + k, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
+                }
+            std::fprintf(stderr, "strata generate: STRATA_FILL_VERIFY: %lld slots equal the arena, arena checksum %016llx\n", (long long) good, (unsigned long long) h);
         }
 #endif
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
@@ -15508,14 +15610,15 @@ int main(int argc, char** argv) {
     };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
+    int64_t kvg_give = 0;   // > 0: no growth, the expert cache gives this many chunks back to the driver (STRATA_VRAM_GIVE, vram_command)
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
         // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
         if (strata::core::qsa_kv_host_lazy() &&
             !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells)))
             return false;
-        if (!kvg.on || cells <= kvg.cells) return true;
+        if (!kvg.on || (cells <= kvg.cells && kvg_give <= 0)) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
+        const int64_t need = kvg_give > 0 ? kvg_give : strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT) && !defined(_WIN32)
@@ -15650,6 +15753,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+        }
+        if (kvg_give > 0) {
+            kvg_give = (int64_t) kvg.spare.size();   // what it could give (fewer when the cache is at its floor)
+            for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);
+            kvg.spare.clear();
+            std::fprintf(stderr, "strata: the expert cache gave %lld slots back to the driver, %lld hotter experts moved to colder ones' slots "
+                                 "(%lld of %lld slots hold experts)\n", (long long) gave, (long long) moved,
+                         (long long) (kvg.lo + (xcache.slots() - kvg.top)), (long long) xcache.slots());
+            return true;
         }
         int64_t fresh = 0;
         auto grow_take = [&]() -> strata::core::VmmChunk {
@@ -22311,6 +22423,31 @@ int main(int argc, char** argv) {
                 reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
                 dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
             } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
+            // STRATA_VRAM_GIVE=1 (off by default): without segments the elastic K/V's way of taking slots serves the command too, one way only: a
+            // chunk mapped into the cache again faults on Linux ROCm (see kvg_trim), so what was given stays free for the next picture.
+            static const bool give_on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_VRAM_GIVE"); return v != nullptr && v[0] == '1'; }();
+            if (!xcache.segmented() && give_on && kvg.on && kvg.from_cache && !multi_gpu && dev_sel <= 0) {
+                for (const PfPart& p : pf_parts)
+                    if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
+                if (!ver.wait_commit(e)) return false;
+                size_t fb = 0, tb = 0;
+                cudaMemGetInfo(&fb, &tb);
+                const int64_t G = (int64_t) strata::core::vmm_granularity(), lack = ((int64_t) reserve << 20) - (int64_t) fb;
+                const auto t0 = Clock::now();
+                if (lack > 0) {
+                    kvg_give = (lack + G - 1) / G;
+                    const bool ok = kvg_ensure(0, adapt_quiesce);
+                    kvg_give = 0;
+                    if (!ok) { e = "VRAM: the expert cache could not give slots back"; return false; }
+                    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+                    cudaMemGetInfo(&fb, &tb);
+                }
+                const int64_t live = kvg.lo + (xcache.slots() - kvg.top), per = (int64_t) (xcache.slot_offset(xcache.slots()) / std::max<int64_t>(1, xcache.slots()));
+                std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld expert_cache_full_mib=%lld vram_free_mib=%lld ms=%.0f\n",
+                            reserve, (long long) live, (long long) xcache.slots(), (long long) (live * per >> 20), (long long) (xcache.slots() * per >> 20),
+                            (long long) (fb >> 20), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                return true;
+            }
             if (!xcache.segmented()) {
                 e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
                 return false;
@@ -29962,7 +30099,72 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
+            // STRATA_REFILL_LATE: the loan's copies are queued here; refill_late_finish waits for them and makes the slots resident
+            bool refill_late_live = false;
+            static cudaStream_t refill_late_cs = nullptr;
+            auto refill_late_finish = [&](std::string& e) -> bool {
+                if (!refill_late_live) return true;
+                refill_late_live = false;
+                const auto t0 = Clock::now();
+                PfPart& p = pf_parts[0];
+                if (const cudaError_t ce = cudaStreamSynchronize(refill_late_cs); ce != cudaSuccess) {
+                    e = std::string("the late refill: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
+                if (!refill_wait(p, e)) return false;
+                res_upload();
+                if (trace) std::fprintf(stderr, "strata trace: late refill landed, waited %.1f ms\n",
+                                        std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                return true;
+            };
+            struct RefillLateGuard {   // however the request ends, the slots are back before the next one
+                decltype(refill_late_finish)& f;
+                ~RefillLateGuard() { std::string e; if (!f(e)) std::fprintf(stderr, "strata serve: %s\n", e.c_str()); }
+            } refill_late_guard{refill_late_finish};
+            // false: not this time (nothing was changed), the caller refills as before
+            auto refill_late_issue = [&](std::string& e) -> bool {
+                if (refill_late_slots() <= 0 || refill_late_live || pf_parts.size() != 1 || !stages.empty() || o.batch > 0 || peer.valid() ||
+                    refill_parts || refill_blocking() || !pending.empty())
+                    return false;
+                PfPart& p = pf_parts[0];
+                if (p.lent.empty() || (int64_t) p.lent.size() > refill_late_slots() || p.sp == nullptr || p.cache == nullptr || p.first_now < 0) return false;
+                const auto& rl = strata::kernels::cpu::expert_layout();
+                std::vector<const uint8_t*> blobs(p.lent.size(), nullptr);
+                for (size_t k = 0; k < p.lent.size(); ++k)
+                    if ((blobs[k] = srcp->blob_stable(p.lent[k].first / g.n_expert, p.lent[k].first % g.n_expert)) == nullptr) return false;
+                const strata::core::OnDevice on(p.dev);
+                if (refill_late_cs == nullptr && cudaStreamCreateWithFlags(&refill_late_cs, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    refill_late_cs = nullptr;
+                    return false;
+                }
+                if (!p.sp->idle(e)) return false;
+                refill_late_live = true;   // from here on the guard finishes it
+                if (!p.cache->scrub_loan_boundary(p.first_now, e, refill_late_cs)) return false;
+                const uint8_t* const base = p.cache->device_slot(p.first_now);
+                bool same = false;
+                for (size_t k = 0; k < p.lent.size(); ++k) {
+                    const auto [i, slot] = p.lent[k];
+                    const uint64_t lo = (uint64_t) (p.cache->device_slot(slot) - base);
+                    if (!p.sp->borrow_slot_touched(lo, lo + (uint64_t) p.cache->slot_capacity(slot))) {
+                        host_res[(size_t) i] = slot;   // untouched: resident at once
+                        same = true;
+                        continue;
+                    }
+#if defined(STRATA_HAVE_Q4S)
+                    const int64_t nb = (int64_t) rl.blob_bytes(i / g.n_expert, i % g.n_expert);
+#else
+                    const int64_t nb = (int64_t) rl.blob_bytes(i / g.n_expert);
+#endif
+                    if (!p.cache->fill_slot(slot, blobs[k], refill_late_cs, e, nb)) return false;
+                    srcp->note_async_read(blobs[k], nullptr);
+                }
+                if (same) res_upload();
+                return true;
+            };
             auto refill = [&](std::string& e) -> bool {
+                if (!refill_late_finish(e)) return false;
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -32071,17 +32273,20 @@ int main(int argc, char** argv) {
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                const bool solo_merge = merge_first_env() && admit_slot < 0 && o.batch == 0 && !req_mask && stages.empty() && !batch_direct_slot &&
+                                        (use_df2 || !use_mtp) && max_new > 0;
+                if (!solo_merge && (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp)) return -1;
+                if (pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
-                if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
+                if (!req_imgs.empty() || (kvg.on && !solo_merge) || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;   // (solo: the loop below grows the K/V before each window)
                 if (::strata::program::RuntimeConfig::value("STRATA_LOGPOS") != nullptr) return -1;
-                if (host_res.empty() || !pending.empty() ||
-                    std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
+                if (!solo_merge && (host_res.empty() || !pending.empty() ||
+                    std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; })))
                     return -1;
-                int mt = strata::kernels::kVerifyMaxT;
+                int mt = solo_merge ? std::min(S, (int) strata::kernels::kVerifyMaxT) : (int) strata::kernels::kVerifyMaxT;
                 for (int k = 0; k < n_pipe; ++k) {
-                    if (!stage_verifier(k).ar_live()) return -1;
+                    if (!solo_merge && !stage_verifier(k).ar_live()) return -1;
                     mt = std::min(mt, stage_verifier(k).max_t());
                 }
                 if (batch_direct_slot)
@@ -32098,7 +32303,12 @@ int main(int argc, char** argv) {
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
                 const bool win = !sb_needs_part && windows_ok(at, to);
-                if (win && !refill(err)) {
+                if (win && refill_late_slots() > 0) {   // the whole part rides in the first window: its loan may go back beside it
+                    const int64_t m = merge_from(at, to);
+                    if (m >= 0 && m <= at) (void) refill_late_issue(err);
+                    err.clear();
+                }
+                if (win && !refill_late_live && !refill(err)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     std::fflush(stdout);
@@ -32327,13 +32537,14 @@ int main(int argc, char** argv) {
                 }
                 co_set.clear();
             }
-            if (!refill(err)) {
+            if (!(refill_late_live && merge_at >= 0 && !cancelled && !shared_kv_oom_abort) && !refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
             // Wave 3C: kick off 1 non-blocking prompt-warmed async promotion batch on adapt_stream overlapped with Window 0
             // so Turn 1 after a spilled prompt starts hot without blocking TTFT.
-            if (!cancelled && !shared_kv_oom_abort && adapt_zero_stall && !ajob && prompt_warm_on &&
+            // (not beside a late refill: its slots are still out; the usual round behind the first window swaps by the same counts)
+            if (!refill_late_live && !cancelled && !shared_kv_oom_abort && adapt_zero_stall && !ajob && prompt_warm_on &&
                 !drive.d.usage.empty() && !tier_rests() && pending.empty() && n >= 256) {
                 adapt_active_slots = o.batch > 1 ? std::max(1, (int) bs.size()) : 1;
                 const std::vector<float> warm_snap = drive.d.usage;
@@ -34958,7 +35169,7 @@ int main(int argc, char** argv) {
                 // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
                 if (((kvg.on && p + T + 64 > kvg.cells) ||
                      (strata::core::qsa_kv_host_lazy() && p + T + 64 > strata::core::qsa_kv_host_pinned_cells())) &&
-                    !kvg_ensure(p + T + 64, adapt_quiesce)) {
+                    (!refill_late_finish(err) || !kvg_ensure(p + T + 64, adapt_quiesce))) {
                     std::printf("ERR the K/V cannot grow: %s\n",
                                 kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     return 1;
@@ -35014,6 +35225,7 @@ int main(int argc, char** argv) {
                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
+                if (refill_late_live && run_ok && !refill_late_finish(err)) run_ok = false;
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -35332,7 +35544,7 @@ int main(int argc, char** argv) {
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = ::strata::program::RuntimeConfig::value("STRATA_DF2_END_UPDATE") == nullptr || ::strata::program::RuntimeConfig::value("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
-                if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                if (df2_end_update && use_df2 && req_df2 && (!merged || admit_slot < 0) && (eos || produced_n >= cap_now())) {
                     if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }

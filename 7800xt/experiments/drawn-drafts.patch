@@ -1,0 +1,320 @@
+--- a/engine/include/strata/kernels/dflash2.hpp
++++ b/engine/include/strata/kernels/dflash2.hpp
+@@ -158,7 +158,14 @@
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
++                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
++                const int32_t* prob_meta = nullptr);
++/// STRATA_DF2_PROB=1 (`prob_meta`: the round's meta words, [8] = the first draft's position, [20..21] = seed, [22] = 1 / temperature, [23] = top_p):
++/// each draft is DRAWN from the selector's distribution q over its 16 candidates, for rejection sampling by the verifier (core/spec_prob.hpp).
++/// From out_tok + kDf2ProbOff: row i has 16 token ids (-1: cut) and 16 probabilities; then the argmax walk's tokens.  out_prob is the argmax
++/// walk's, so nothing that picks a window's length or source from it depends on a draw.  1 / temperature = 0: the argmax walk alone.
++constexpr int kDf2ProbOff = 1024;
++constexpr int kDf2ProbStride = 2 * kDf2TopK;
+ 
+ /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
+ /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
+--- a/engine/include/strata/core/dflash2.hpp
++++ b/engine/include/strata/core/dflash2.hpp
+@@ -169,6 +169,13 @@
+     /// One round: the new context rows (n_new >= 1: the committed window rows, taps device [n_new][n_taps * n_embd], positions pos0 ...; > kRows flushes context() then runs block-only exec_[0]),
+     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
+     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
++    /// STRATA_DF2_PROB=1: this request's sampling (temperature <= 0: argmax drafts), then for the last draft(): were its tokens drawn, their
++    /// distributions (kDrafts rows of core::kSpecQStride, for Verifier::set_spec_q) and the argmax walk's tokens (independent of the draws).
++    static bool prob_env();
++    void set_sampling(uint64_t seed, float temperature, float top_p);
++    bool prob_round() const { return prob_round_; }
++    const int32_t* spec_q() const { return prob_q_.data(); }
++    const int32_t* argmax_drafts() const { return prob_top_; }
+     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+     /// Block-only 2nd-block chained draft at anchor position `s` using existing KV ring (0 KV mutation, 0 rollback).
+     bool draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+@@ -373,6 +380,13 @@
+     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
+     int32_t* m_meta_ = nullptr;
++    uint64_t prob_seed_ = 0;
++    float prob_inv_t_ = 0.0f, prob_top_p_ = 1.0f;
++    bool prob_round_ = false;
++    std::vector<int32_t> prob_q_;
++    int32_t prob_top_[16] = {};
++    void stage_sampling(bool draw);
++    void read_prob();
+     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+     float* hp_out_ = nullptr;
+     void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -1,4 +1,5 @@
+ // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
++#include "strata/core/spec_prob.hpp"
+ #include "strata/core/dflash2.hpp"
+ #include "strata/kernels/rv_head.hpp"
+ #include "strata/kernels/window_limits.hpp"
+@@ -692,7 +693,7 @@
+     if (!mapped((r97_2br ? 64 : 32) * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
+     h_meta_ = (int32_t*) hd;
+     m_meta_ = (int32_t*) dd;
+-    if (!mapped((r97_2br ? 1024 : 512) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
++    if (!mapped((prob_env() ? 2048 : r97_2br ? 1024 : 512) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+     h_out_ = (int32_t*) hd;
+     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
+     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+@@ -1373,7 +1374,7 @@
+                    reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+-                   reinterpret_cast<float*>(topscratch_));
++                   reinterpret_cast<float*>(topscratch_), prob_env() ? d_meta_ : nullptr);
+         if (tree_mode_) {
+             cudaStream_t tcs = tree_fork ? cs2_ : cs;
+             float* d_lzt = nullptr;
+@@ -2576,6 +2577,46 @@
+     return draft_finish(drafts, probs, err);
+ }
+ 
++bool Dflash2Drafter::prob_env() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_PROB"); return e != nullptr && e[0] == '1'; }();
++    return on;
++}
++
++void Dflash2Drafter::set_sampling(uint64_t seed, float temperature, float top_p) {
++    // STRATA_DF2_PROB_DT=x: the drafter draws at x * the request's temperature; any q is exact, it only changes how often a draft is kept
++    static const float dt = [] { const char* e = std::getenv("STRATA_DF2_PROB_DT"); const float v = e ? (float) std::atof(e) : 1.0f; return v > 0.0f ? v : 1.0f; }();
++    prob_seed_ = seed;
++    prob_inv_t_ = prob_env() && !tree_mode_ && !dmtp_ && temperature > 0.0f ? 1.0f / (temperature * dt) : 0.0f;
++    prob_top_p_ = top_p > 0.0f ? top_p : 1.0f;
++}
++
++void Dflash2Drafter::stage_sampling(bool draw) {
++    if (!prob_env()) return;
++    const float inv_t = draw ? prob_inv_t_ : 0.0f;
++    if (draw) prob_round_ = false;
++    h_meta_[20] = (int32_t) (uint32_t) prob_seed_;
++    h_meta_[21] = (int32_t) (uint32_t) (prob_seed_ >> 32);
++    std::memcpy(h_meta_ + 22, &inv_t, 4);
++    std::memcpy(h_meta_ + 23, &prob_top_p_, 4);
++}
++
++void Dflash2Drafter::read_prob() {
++    prob_round_ = false;
++    if (!prob_env() || !(prob_inv_t_ > 0.0f) || (split_head_ && !tree_mode_)) return;
++    constexpr int K = kernels::kDf2TopK;
++    prob_q_.assign((size_t) kDrafts * kSpecQStride, -1);
++    const volatile int32_t* ext = h_out_ + kernels::kDf2ProbOff;
++    for (int i = 0; i < ndraft_; ++i) {
++        int32_t* q = prob_q_.data() + (size_t) i * kSpecQStride;
++        const volatile int32_t* row = ext + i * kernels::kDf2ProbStride;
++        int n = 0;
++        for (int j = 0; j < K; ++j)
++            if (row[j] >= 0) { q[n] = row[j]; q[kSpecQEntries + n] = row[K + j]; ++n; }   // the probability as its bits
++        prob_top_[i] = ext[ndraft_ * kernels::kDf2ProbStride + i];
++    }
++    prob_round_ = true;
++}
++
+ bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+     if (!bound_) { err = "dflash2: not bound"; return false; }
+     if (!context_wait(err)) return false;
+@@ -2588,6 +2629,7 @@
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s + i); }
+     const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s, have_ctx_) : s;
+     h_meta_[16] = anchor;
++    stage_sampling(false);
+     h_meta_[17] = (int32_t) kv_len;   // bound KV ring attention strictly to valid target-tap slots [0..have_ctx_-1]
+     h_meta_[18] = epoch_;
+     h_meta_[24] = anchor;
+@@ -2636,6 +2678,7 @@
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+     const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s_start, have_ctx_) : s_start;
+     h_meta_[16] = prefix_toks[0];
++    stage_sampling(false);
+     h_meta_[17] = (int32_t) kv_len;
+     h_meta_[18] = epoch_;
+     for (int i = 0; i < n_prefix; ++i) h_meta_[24 + i] = prefix_toks[i];
+@@ -2708,6 +2751,7 @@
+     const int64_t s = pos0 + n_new;
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
+     h_meta_[16] = anchor;
++    stage_sampling(true);
+     h_meta_[18] = epoch_;
+     h_meta_[17] = (int32_t) s;
+     h_meta_[19] = (!wide && sparse_kv_on_) ? (long_cursor_ % long_cap_) : -1;
+@@ -3013,6 +3057,7 @@
+         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
+         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+     }
++    read_prob();
+     if (timing_) {
+         float ms = 0;
+         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;
+@@ -3177,6 +3222,7 @@
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+     const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s_start, have_ctx_) : s_start;
+     h_meta_[16] = prefix_toks[n_prefix - 1];   // exact predecessor for first MASK output row
++    stage_sampling(false);
+     h_meta_[17] = (int32_t) kv_len;
+     h_meta_[18] = epoch_;
+     h_meta_[20] = n_prefix;
+@@ -3355,6 +3401,7 @@
+     const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(std::min(s0, s1), have_ctx_) : std::min(s0, s1);
+     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s0 + i); h_meta_[40 + i] = (int32_t) (s1 + i); }
+     h_meta_[16] = pfx0[n_prefix - 1];
++    stage_sampling(false);
+     h_meta_[17] = (int32_t) kv_len;
+     h_meta_[18] = epoch_;
+     h_meta_[20] = n_prefix;
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -3114,6 +3114,70 @@
+     pdl_trigger();
+ }
+ 
++__device__ __forceinline__ uint64_t df2_mix(uint64_t z) {
++    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
++    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
++    return z ^ (z >> 31);
++}
++// STRATA_DF2_PROB=1, see kernels/dflash2.hpp.  The draw's uniform is the drafter's own: a hash of the seed and the position, not the verifier's Philox streams.
++__global__ void select_walk_prob_kernel(const float* pair_sc, const int32_t* tok, int rows, const int32_t* meta, int32_t* out_tok, float* out_prob) {
++    pdl_wait();
++    if (threadIdx.x == 0) {
++        const uint64_t seed = (uint64_t) (uint32_t) meta[20] | ((uint64_t) (uint32_t) meta[21] << 32);
++        const float inv_t = __int_as_float(meta[22]), top_p = __int_as_float(meta[23]);
++        const int64_t pos = meta[8];
++        int32_t* ext = out_tok + kDf2ProbOff;
++        int b = 0;
++        for (int i = 0; i < rows; ++i) {   // the argmax walk
++            const float* sc = pair_sc + b * kDf2TopK;
++            int bj = 0;
++            float bv = sc[0], z = 0.0f;
++            for (int j = 1; j < kDf2TopK; ++j)
++                if (sc[j] > bv) { bv = sc[j]; bj = j; }
++            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
++            const int32_t id = tok[i * kDf2TopK + bj];
++            ext[rows * kDf2ProbStride + i] = id;
++            if (!(inv_t > 0.0f)) out_tok[i] = id;
++            out_prob[i] = 1.0f / z;
++            b = 1 + i * kDf2TopK + bj;
++        }
++        b = 0;
++        for (int i = 0; inv_t > 0.0f && i < rows; ++i) {   // the drawn walk
++            const float* sc = pair_sc + b * kDf2TopK;
++            float bv = sc[0], e[kDf2TopK], q[kDf2TopK], z = 0.0f, zq = 0.0f;
++            for (int j = 1; j < kDf2TopK; ++j) bv = sc[j] > bv ? sc[j] : bv;
++            for (int j = 0; j < kDf2TopK; ++j) { e[j] = __expf(sc[j] - bv); z += e[j]; }
++            for (int j = 0; j < kDf2TopK; ++j) {
++                float above = 0.0f;   // top_p before the temperature, as the target's chain has it
++                for (int l = 0; l < kDf2TopK; ++l)
++                    if (sc[l] > sc[j]) above += e[l];
++                q[j] = above < top_p * z ? __expf((sc[j] - bv) * inv_t) : 0.0f;
++                zq += q[j];
++            }
++            const uint64_t h = df2_mix(df2_mix(seed + 0x9E3779B97F4A7C15ull) ^ ((uint64_t) (pos + i) * 0xD1B54A32D192ED03ull));
++            const float u = (float) (h >> 40) * (1.0f / 16777216.0f) * zq;
++            float cum = 0.0f;
++            int bj = -1, last = 0;
++            for (int j = 0; j < kDf2TopK; ++j) {
++                if (!(q[j] > 0.0f)) continue;
++                last = j;
++                cum += q[j];
++                if (bj < 0 && u < cum) bj = j;
++            }
++            if (bj < 0) bj = last;
++            int32_t* row = ext + i * kDf2ProbStride;
++            for (int j = 0; j < kDf2TopK; ++j) {
++                row[j] = q[j] > 0.0f ? tok[i * kDf2TopK + j] : -1;
++                ((float*) row)[kDf2TopK + j] = q[j] / zq;
++            }
++            out_tok[i] = tok[i * kDf2TopK + bj];
++            b = 1 + i * kDf2TopK + bj;
++        }
++    }
++    __syncwarp();
++    pdl_trigger();
++}
++
+ __global__ void tap_rows_kernel(const float* __restrict__ R, float* __restrict__ out, int64_t out_stride, int64_t n, int hc) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     const int r = blockIdx.y;
+@@ -3882,7 +3946,7 @@
+ }
+ 
+ void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
++                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch, const int32_t* prob_meta) {
+     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
+     cudaStream_t st = (cudaStream_t) stream;
+     if (pair_scratch != nullptr && rows > 1) {
+@@ -3890,7 +3954,8 @@
+         if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+         else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
+         check("select_pair");
+-        launch_pdl(select_walk_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
++        if (prob_meta != nullptr) launch_pdl(select_walk_prob_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, prob_meta, out_tok, out_prob);
++        else launch_pdl(select_walk_kernel, dim3(1), dim3(32), 0, st, pair_scratch, tok, rows, out_tok, out_prob);
+         check("select_walk");
+         return;
+     }
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -33704,6 +33704,7 @@
+             };
+             strata::spec::TreePlan16 srv_tree16{};
+             bool srv_have_tree = false;
++            if (req_df2) df2.set_sampling(req_sp.seed, req_sp.greedy ? 0.0f : req_sp.temperature, req_sp.top_p);
+             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
+                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
+@@ -34557,6 +34558,13 @@
+                     }
+                     if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
+                         const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
++                        if (df2.prob_round()) {
++                            // drawn drafts (STRATA_DF2_PROB): how many of them are offered may not depend on the draws, and the rows after the first
++                            // block (its probabilities) do: they only extend a window that already holds all of the drawn ones
++                            const int own = std::min(srv_bw_b1_n, S_mtp - 1);
++                            T = std::max(T, srv_bw_spec.choose_t(dprob.data(), own, own, 0, bw_room, srv_bw_draft_ms));
++                            if (T == own + 1) T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
++                        } else
+                         T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
+                     }
+                     {   // STRATA_DEEP_FORCE_T=N (measurement only): every round runs N rows, the ones past the drafts are rejected
+@@ -34591,12 +34599,14 @@
+                         // guess is still offered when that guess has a probability below P and the copy matched at least M tokens
+                         static const double unsure_p = [] { const char* e = std::getenv("STRATA_COPY_UNSURE"); return e ? std::atof(e) / 100.0 : 0.0; }();
+                         static const int unsure_m = [] { const char* e = std::getenv("STRATA_COPY_UNSURE_MATCH"); return e ? std::atoi(e) : 4; }();
+-                        const bool unsure = unsure_p > 0.0 && req_df2 && req_draft_on && !probabilistic && k > 0 && sbuf[0] != drafts[0] &&
++                        // STRATA_DF2_PROB: whether a copy is taken is asked of the drafter's argmax, not of the token it drew
++                        const int32_t* const first_guess = req_df2 && df2.prob_round() ? df2.argmax_drafts() : drafts.data();
++                        const bool unsure = unsure_p > 0.0 && req_df2 && req_draft_on && !probabilistic && k > 0 && sbuf[0] != first_guess[0] &&
+                                             dprob[0] < unsure_p && sfx_match >= unsure_m;
+                         const auto candidate=DraftControl::offer(probabilistic?source_policy:policy,
+                             {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
+                             {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:req_draft_on&&!unsure?DraftReady::ready:DraftReady::none,
+-                             drafts.data()},sam_tree_handles_raw?0:k,dc_learning?S_look-1:0);
++                             first_guess},sam_tree_handles_raw?0:k,dc_learning?S_look-1:0);
+                         if (candidate.eligible) {
+                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
+                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
+@@ -34620,7 +34630,7 @@
+                             const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+                             if (s > 0) {
+                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
+-                                for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
++                                for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = first_guess[0];
+                                 sfx_cached = false;
+                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
+                                     const int t = graph_fits(T, p);
+@@ -35160,6 +35170,8 @@
+                 // (never on a first window: a merged one holds prompt tokens, not drafts)
+                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
+                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && active_mtp().prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(active_mtp().spec_q(), T_mtp - 1);   // only candidates the MTP drew
++                else if (req_df2 && df2.prob_round() && !from_sfx && !first_window && !merged && !srv_round_tree && T_mtp > 1)
++                    ver.set_spec_q(df2.spec_q(), std::min({T_mtp - 1, S_mtp - 1, strata::core::Dflash2Drafter::kDrafts}));   // the rows after them are point masses
+                 const auto decode_pool_fn = use_mtp && active_mtp().prob() ? invariant_win_pool_fn : win_pool_fn;
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                 if (any_shared_kv() && shared_kv_min_free_pages() < (int64_t) T)

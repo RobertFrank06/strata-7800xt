@@ -10,4 +10,4 @@ OUT="$ENGINE/terminal/strata-qwen4-35b-a3b-ud-q4_k_xl.json"
 sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@MODELS@|$MODELS|g" -e "s|@DATA@|$DATA|g" -e "s|@HOME@|$HOME|g" -e "s|@HOST@|$HOST|g" "$ENGINE/7800xt/qwen4-35b-a3b.json.in" > "$OUT"
 if [ "${1:-}" = "--config-only" ]; then echo "$OUT"; exit 0; fi
 cd "$ENGINE/terminal"
-exec .venv/bin/python serve/server.py --engine strata --config "$OUT" "$@"
+exec .venv/bin/python -m serve.server --engine strata --config "$OUT" "$@"

@@ -1420,6 +1420,13 @@ public:
     void set_gguf(const std::string& native) { gguf_ = native; }
     void close();
 
+    /// STRATA_ARENA_LATE=1 (off by default; experts from the GGUF, private arena, buffered reads): `open` returns while reader threads still fill
+    /// the arena.  blob(), blob_at() and device_alias() wait for the layer they are asked for; `finish_load` waits for all of it, says whether the
+    /// read was good and must be called before the engine serves.
+    bool loading() const { return late_ != nullptr; }
+    bool layer_loaded(int64_t layer) const { return late_ == nullptr || late_->done[(size_t) layer].load(std::memory_order_acquire) != 0; }
+    bool finish_load(std::string& err);
+
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
@@ -1482,6 +1489,13 @@ public:
     double load_copy_seconds() const { return load_copy_s_; }
 
 private:
+    struct Late {
+        std::unique_ptr<std::atomic<uint8_t>[]> done;   ///< per layer: 1 its experts are in the arena, 2 the load ended (good or not)
+        std::thread reader;
+        LoadStats st;
+    };
+    std::unique_ptr<Late> late_;     ///< set by `open`, taken away by `finish_load` / `close`, on the start's one thread
+    void wait_layer(int64_t layer) const;
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;
@@ -1625,6 +1639,7 @@ private:
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr);
+                            const PadMap* pad = nullptr,
+                            std::atomic<uint8_t>* layer_done = nullptr);
 
 }  // namespace strata::core

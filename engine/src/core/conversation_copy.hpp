@@ -159,7 +159,7 @@ inline void background_thread_placement() {
 /// non-zero GPU (or across 2 MiB VMM elastic KV chunks). Stage pageable host <-> device transfers through a
 /// pooled 2 MiB pinned bounce buffer split at 2 MiB device boundaries.
 inline cudaError_t hip_bounce_buffer(void*& out) {
-    constexpr size_t kHipBounceBytes = 2u << 20;
+    constexpr size_t kHipBounceBytes = 4u << 20;   // two halves (STRATA_COPY_PIPE)
     void*& slot = thread_copy_handles().hip_bounce;
     if (!slot) {
         CopyHandlePool& p = copy_handle_pool();
@@ -174,6 +174,49 @@ inline cudaError_t hip_bounce_buffer(void*& out) {
     }
     out = slot;
     return cudaSuccess;
+}
+#endif
+
+#if defined(STRATA_USE_HIP)
+/// STRATA_COPY_PIPE=1 (off by default): large pageable copies use the two halves of the bounce buffer in turn, the card on one while the CPU
+/// is on the other; the plain loop does DMA and memcpy one after the other.
+inline bool copy_pipe_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_COPY_PIPE"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+inline cudaError_t hip_bounce_pipe(uint8_t* dst, const uint8_t* src, size_t bytes, bool to_dev, uint8_t* bounce, hipStream_t s) {
+    constexpr size_t kStep = 2u << 20;
+    hipEvent_t ev[2] = {nullptr, nullptr};
+    hipError_t e = hipEventCreateWithFlags(&ev[0], hipEventDisableTiming);
+    if (e == hipSuccess) e = hipEventCreateWithFlags(&ev[1], hipEventDisableTiming);
+    uint8_t* back[2] = {nullptr, nullptr};   // device to host: where a filled half belongs
+    size_t len[2] = {0, 0};
+    bool live[2] = {false, false};
+    auto settle = [&](int h) -> hipError_t {
+        if (!live[h]) return hipSuccess;
+        const hipError_t w = hipEventSynchronize(ev[h]);
+        live[h] = false;
+        if (w == hipSuccess && !to_dev) std::memcpy(back[h], bounce + (size_t) h * kStep, len[h]);
+        return w;
+    };
+    int h = 0;
+    for (size_t o = 0; e == hipSuccess && o < bytes; h ^= 1) {
+        const uintptr_t dev = reinterpret_cast<uintptr_t>(to_dev ? dst + o : src + o);
+        const size_t n = (std::min)(bytes - o, kStep - (size_t) (dev & (kStep - 1u)));   // not across a 2 MiB device boundary
+        e = settle(h);
+        if (e != hipSuccess) break;
+        uint8_t* half = bounce + (size_t) h * kStep;
+        if (to_dev) std::memcpy(half, src + o, n);
+        e = to_dev ? hipMemcpyAsync(dst + o, half, n, hipMemcpyHostToDevice, s) : hipMemcpyAsync(half, src + o, n, hipMemcpyDeviceToHost, s);
+        if (e == hipSuccess) e = hipEventRecord(ev[h], s);
+        live[h] = e == hipSuccess;
+        back[h] = dst + o; len[h] = n; o += n;
+        core::progress_beat();
+    }
+    for (int k = 0; k < 2; ++k, h ^= 1) { const hipError_t w = settle(h); if (e == hipSuccess) e = w; }
+    if (e != hipSuccess) (void) hipStreamSynchronize(s);   // nothing of a failed copy is left in flight
+    for (hipEvent_t x : ev) if (x != nullptr) (void) hipEventDestroy(x);
+    return e;
 }
 #endif
 
@@ -201,6 +244,8 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
         if ((dst_dev && src_pageable) || (src_dev && dst_pageable)) {
             void* bounce = nullptr;
             if (hip_bounce_buffer(bounce) == cudaSuccess && bounce != nullptr) {
+                if (bytes >= ((size_t) 8 << 20) && copy_pipe_on())
+                    return hip_bounce_pipe(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes, dst_dev, static_cast<uint8_t*>(bounce), s);
                 constexpr size_t kStep = 2u << 20;
                 auto* dp = static_cast<uint8_t*>(dst);
                 auto* sp = static_cast<const uint8_t*>(src);

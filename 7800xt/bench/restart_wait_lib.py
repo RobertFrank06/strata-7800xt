@@ -1,5 +1,5 @@
 """Shared by restart_wait.py and compact_wait.py: start and stop a lab engine, a long chat, the wait for the first word."""
-import json,sys,subprocess,time,urllib.request,socket,pathlib,re,shutil
+import json,sys,subprocess,time,urllib.request,socket,pathlib,re,shutil,os
 ENGINE=pathlib.Path(__file__).resolve().parents[2]; D=ENGINE/'7800xt/bench/out'; T=ENGINE/'terminal'; PORT=8097
 base=json.load(open(T/'strata-qwen4-35b-a3b-ud-q4_k_xl.json')); base['host']='127.0.0.1'
 SYS="You are a coding agent. Answer in one short sentence.\n\n# Project notes\n"+(ENGINE/'docs/DETAILS.md').read_text().replace('<|','< ')[:42000]
@@ -20,12 +20,12 @@ def ask(m,n=60):
     return first or -1,u.get('prompt_tokens'),(u.get('prompt_tokens_details') or {}).get('cached_tokens'),s.strip()
 def start(c,name,k):
     c['log']=str(D/f'{name}.{k}.engine.log'); pathlib.Path(c['log']).unlink(missing_ok=True); f=D/f'{name}.json'; f.write_text(json.dumps(c)); t=time.time()
-    p=subprocess.Popen([str(T/'.venv/bin/python'),'serve/server.py','--engine','strata','--config',str(f),'--port',str(PORT)],cwd=T,stdout=open(D/f'{name}.{k}.server.log','w'),stderr=subprocess.STDOUT)
+    p=subprocess.Popen([str(T/'.venv/bin/python'),*(['serve/server.py'] if os.environ.get('RUN')=='script' else ['-m','serve.server']),'--engine','strata','--config',str(f),'--port',str(PORT)],cwd=T,stdout=open(D/f'{name}.{k}.server.log','w'),stderr=subprocess.STDOUT)
     while time.time()-t<120 and p.poll() is None:
         try:
             if json.load(urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health',timeout=3)).get('loaded'): return p,time.time()-t
         except OSError: pass
-        time.sleep(.2)
+        time.sleep(.02)
     p.kill(); sys.exit('engine did not start')
 def stop(p):
     t=time.time(); p.terminate()
@@ -41,4 +41,6 @@ def config(e):
         v=e.pop(k); g=c['draft_args'] if k in c['draft_args'] else c['args']
         if k in g: g[g.index(k)+1]=v
         else: g+=[k]+([v] if v else [])
+    for k in [k for k in e if k.startswith('cfg.')]: c[k[4:]]=json.loads(e.pop(k))   # an option of the server, for example cfg.think_eos_ban=true
+    if os.environ.get('EXE'): c['exe']=os.environ['EXE']   # a wrapper around the engine, for example a profiler
     c['env'].update(e); return c

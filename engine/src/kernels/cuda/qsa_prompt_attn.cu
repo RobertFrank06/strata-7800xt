@@ -5003,6 +5003,26 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 #endif
 }
 
+#if STRATA_PA_GFX11
+// i8_to_h with two codes an instruction: 0x6400 | (code + 128) is the FP16 number 1024 + 128 + code (ulp 1 there), minus 1152: exact
+__device__ __forceinline__ wh8 i8_to_h_pk(const uint32_t* x) {
+    typedef _Float16 wh2 __attribute__((ext_vector_type(2)));
+    const wh2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
+    wh8 h;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t u = x[i] ^ 0x80808080u;
+        const wh2 a = __builtin_bit_cast(wh2, __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u)) + off;
+        const wh2 b = __builtin_bit_cast(wh2, __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u)) + off;
+        h[4 * i] = a[0]; h[4 * i + 1] = a[1]; h[4 * i + 2] = b[0]; h[4 * i + 3] = b[1];
+    }
+    return h;
+}
+template <int L> __device__ __forceinline__ uint32_t pa_quad(uint32_t w) {   // lane L of this lane's group of four
+    return (uint32_t) __builtin_amdgcn_update_dpp((int) w, (int) w, L * 0x55, 0xf, 0xf, 1);
+}
+#endif
+
 __device__ __forceinline__ void pa_lds_barrier() {
 #if defined(__GFX12__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -5166,7 +5186,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         // stage this wave's V slice and scale
         {
             if constexpr (TR == 3) {
-#if !STRATA_PA_GFX11 && defined(__GFX12__)
+#if STRATA_PA_GFX11 || defined(__GFX12__)
                 // 4x4 in-register byte transpose: S.v[warp] reinterpreted as uint32_t[64][10] (stride 10 = 0 bank conflicts on ds_load_b64!)
                 const int c4 = lane >> 2, sub = lane & 3;
                 const uint32_t s_lo = (uint32_t) sub | ((uint32_t) (4 + sub) << 8);
@@ -5179,10 +5199,14 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
                 for (int dw = 0; dw < 16; ++dw) {
                     const uint32_t w = vw[dw];
+#if STRATA_PA_GFX11
+                    const uint32_t w0 = pa_quad<0>(w), w1 = pa_quad<1>(w), w2 = pa_quad<2>(w), w3 = pa_quad<3>(w);
+#else
                     const uint32_t w0 = __shfl(w, (c4 << 2) | 0);
                     const uint32_t w1 = __shfl(w, (c4 << 2) | 1);
                     const uint32_t w2 = __shfl(w, (c4 << 2) | 2);
                     const uint32_t w3 = __shfl(w, (c4 << 2) | 3);
+#endif
                     const uint32_t p01 = __builtin_amdgcn_perm(w1, w0, s_lo);
                     const uint32_t p23 = __builtin_amdgcn_perm(w3, w2, s_lo);
                     vt[(4 * dw + sub) * 10 + c4] = __builtin_amdgcn_perm(p23, p01, 0x05040100u);
@@ -5217,7 +5241,11 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
+                #if STRATA_PA_GFX11
+                const wh8 b = TR == 3 ? i8_to_h_pk(cd.kx[nt][kk]) : i8_to_h(cd.kx[nt][kk]);
+#else
                 const wh8 b = i8_to_h(cd.kx[nt][kk]);
+#endif
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
@@ -5305,6 +5333,11 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                         const uint2 v2 = *reinterpret_cast<const uint2*>(&vt[d * 10 + 2 * (2 * ks + half)]);
                         const uint32_t vx[2] = {v2.x, v2.y};
                         b = i8_to_h(vx);
+#elif STRATA_PA_GFX11
+                        const uint32_t* vt = reinterpret_cast<const uint32_t*>(&S.v[warp][0][0]) + d * 10 + 4 * ks;
+                        const uint2 v0 = *reinterpret_cast<const uint2*>(vt), v1 = *reinterpret_cast<const uint2*>(vt + 2);
+                        const uint32_t vx[4] = {v0.x, v0.y, v1.x, v1.y};
+                        b = i8_to_h_pk(vx);
 #else
 #pragma unroll
                         for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
@@ -6235,6 +6268,7 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
             use_tr3 = !use_tr5 && !use_tr4 && r97_vtr_sub;
         } else (void) hipGetLastError();
     }
+    if (trim == 3) use_tr3 = true;   // STRATA_PA_TRIM=3: the V codes staged turned, 16 a load, and two codes converted an instruction (same bits)
     if (use_tr5) { if (rpf) STRATA_PA_L(true, 5); else STRATA_PA_L(false, 5); }
     else if (use_tr4) { if (rpf) STRATA_PA_L(true, 4); else STRATA_PA_L(false, 4); }
     else if (use_tr3) { if (rpf) STRATA_PA_L(true, 3); else STRATA_PA_L(false, 3); }
