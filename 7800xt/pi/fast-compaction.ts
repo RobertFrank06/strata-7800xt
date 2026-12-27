@@ -11,6 +11,7 @@
  *                                             chat rests, the place to cut is chosen, and the engine reads the shortened chat ahead.  0: never
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
 
 const PROMPT = `Write a structured checkpoint summary of this whole conversation, from which another LLM will continue the work without seeing the conversation. If the conversation starts with an earlier summary, carry its information over and update it.
@@ -85,6 +86,9 @@ function filesOf(branch: any[]): Files {
 
 const LOCAL = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/;
 
+/** What decides whether the engine can go on from there: the tools, the level in the first line and the first `n` messages. */
+const frontOf = (p: any, n: number) => JSON.stringify([p.tools, p.chat_template_kwargs?.front_effort, p.messages.slice(0, n)]);
+
 const usageOf = (u: any) => {
 	const cached = u.prompt_tokens_details?.cached_tokens ?? 0;
 	return {
@@ -125,7 +129,7 @@ export default function (pi: ExtensionAPI) {
 	let last: { payload: any; at: number } | undefined;
 	let busy = false;
 	let running = false; // the agent works: its next request comes by itself
-	let ahead: { stop: AbortController; messages?: any[] } | undefined;
+	let ahead: { stop: AbortController; front?: string; length?: number } | undefined;
 	// the summary written ahead, with the first entry that stays; `tokens`: the size of the chat then
 	type Early = { stop: AbortController; tokens: number; prev?: Early; out?: Summary & { cut: string; details: Files; chat: any[]; read?: boolean }; timer?: any };
 	let early: Early | undefined;
@@ -137,17 +141,21 @@ export default function (pi: ExtensionAPI) {
 
 	// Not awaited: Pi stays usable.  Pi's own code writes the messages, so they are the same as in the next request.
 	const readAhead = (model: any, payload: any, ctx: any, chat: any[], done?: () => void) => {
-		const mine: { stop: AbortController; messages?: any[] } = { stop: new AbortController() };
+		const mine: { stop: AbortController; front?: string; length?: number } = { stop: new AbortController() };
 		ahead = mine;
 		const t0 = Date.now();
 		void (async () => {
-			const head = payload.messages.filter((m: any, i: number) => i === 0 && (m.role === "system" || m.role === "developer"));
-			const out = await ctx.modelRegistry.complete(model, { messages: convertToLlm(chat) }, {
+			const box: any = { messages: chat, ctx }; // chat-front.ts, when it is there, rewrites it like the next request
+			pi.events.emit("chat-front", box);
+			const out = await ctx.modelRegistry.complete(model, { messages: convertToLlm(box.messages) }, {
 				signal: mine.stop.signal,
 				onPayload: (p: any) => {
-					mine.messages = [...head, ...p.messages.filter((m: any) => m.role !== "system" && m.role !== "developer")];
-					const { max_completion_tokens, ...rest } = payload;
-					return { ...rest, messages: mine.messages, max_tokens: 1 };
+					const { max_completion_tokens, tools: _, ...rest } = payload;
+					const all = { ...rest, messages: p.messages, ...(p.tools ? { tools: p.tools } : {}) };
+					const next = box.finish?.(all) ?? all;
+					mine.length = next.messages.length;
+					mine.front = frontOf(next, mine.length!);
+					return { ...next, max_tokens: 1 };
 				},
 			} as any);
 			debug(`read ahead in ${((Date.now() - t0) / 1000).toFixed(1)} s, ${out.usage?.input} read, ${out.usage?.cacheRead} remembered, ${out.stopReason}`);
@@ -161,7 +169,7 @@ export default function (pi: ExtensionAPI) {
 		const p = event.payload as any;
 		if (busy || !Array.isArray(p?.messages) || p.messages.length < 2) return;
 		// Reading ahead goes on if it is the start of this request, and makes way if not.
-		if (ahead && JSON.stringify(p.messages.slice(0, ahead.messages?.length ?? 0)) !== JSON.stringify(ahead.messages ?? null)) {
+		if (ahead && frontOf(p, ahead.length ?? 0) !== ahead.front) {
 			debug("reading ahead stopped, another request came");
 			ahead.stop.abort();
 		}
@@ -207,7 +215,8 @@ export default function (pi: ExtensionAPI) {
 				tries = 0;
 				debug(`summary ahead in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
 				const id = "early-compaction";
-				const entry = { type: "compaction", id, parentId: branch.at(-1).id, timestamp: new Date().toISOString(), summary: mine.out.text, firstKeptEntryId: cut, tokensBefore: tokens, details, fromHook: true };
+				const entry = { type: "compaction", id, parentId: branch.at(-1).id, timestamp: new Date().toISOString(), summary: mine.out.text, firstKeptEntryId: cut, tokensBefore: tokens, details, fromHook: true,
+					systemMessage: getCurrentSystemMessage(buildSessionContext(branch as any, branch.at(-1).id).messages as any) }; // as Pi does it
 				ready.chat = buildSessionContext([...branch, entry] as any, id).messages;
 				readAhead(model, seen.payload, ctx, ready.chat, () => { ready.read = true; });
 			} catch (e) {

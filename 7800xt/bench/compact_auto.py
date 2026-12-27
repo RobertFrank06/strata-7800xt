@@ -12,7 +12,7 @@ NODE=sorted(glob.glob(os.path.expanduser('~/.nvm/versions/node/v*/bin')))[-1]; A
 FACTS=["The release must stay compatible with Python 3.9.","The deploy key folder is /srv/kiwi-7391.","We decided to keep the retry limit at 17 because the gateway drops slower clients.","The bug to fix next is in parse_ranges(), it loses the last range."]
 class Pi:
     def __init__(s,ext):
-        s.p=subprocess.Popen([NODE+'/pi','--mode','rpc','--no-session','--model','local/'+c['model_name']]+(['--extension',str(R.ENGINE/'7800xt/pi/fast-compaction.ts')] if ext else []),cwd=A,env={**os.environ,'PATH':NODE+':'+os.environ['PATH'],'PI_CODING_AGENT_DIR':str(A),'FAST_COMPACTION_DEBUG':'1','FAST_COMPACTION_EARLY':'0' if ext!='early' else '24000','PI_OFFLINE':'1'},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(R.D/f'{name}.pi.log','a'),text=True); s.q=queue.Queue()
+        s.p=subprocess.Popen([NODE+'/pi','--mode','rpc','--no-session','--model','local/'+c['model_name']]+([y for x in ('chat-front.ts','fast-compaction.ts') for y in ('--extension',str(R.ENGINE/'7800xt/pi'/x))] if ext else []),cwd=A,env={**os.environ,'PATH':NODE+':'+os.environ['PATH'],'PI_CODING_AGENT_DIR':str(A),'FAST_COMPACTION_DEBUG':'1','FAST_COMPACTION_EARLY':'0' if ext!='early' else '24000','PI_OFFLINE':'1'},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(R.D/f'{name}.pi.log','a'),text=True); s.q=queue.Queue()
         threading.Thread(target=lambda:[s.q.put(l) for l in s.p.stdout],daemon=True).start()
     def do(s,cmd,until,t=240):
         a=time.time(); first=None; text=''; s.p.stdin.write(json.dumps(cmd)+'\n'); s.p.stdin.flush()

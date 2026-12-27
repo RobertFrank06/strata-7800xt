@@ -7,7 +7,7 @@ const root=join(homedir(),'.pi/agent/sessions'); let sys=0;
 for(const d of readdirSync(root)) for(const f of readdirSync(join(root,d)).filter(f=>f.endsWith('.jsonl'))){
   const E=readFileSync(join(root,d,f),'utf8').split('\n').filter(Boolean).flatMap(l=>{try{return[JSON.parse(l)]}catch{return[]}});
   if(!E.some(e=>e.message?.role==='system')) continue;
-  const h={}; let branch=[],level='high'; mod.default({on:(n,g)=>h[n]=g,getThinkingLevel:()=>level});
+  const h={}; let branch=[],level='high'; mod.default({on:(n,g)=>h[n]=g,events:{on(){}},getThinkingLevel:()=>level});
   let msgs=[],prev=null; const out=[];
   for(const e of E){
     if(e.type==='thinking_level_change') level=e.thinkingLevel;

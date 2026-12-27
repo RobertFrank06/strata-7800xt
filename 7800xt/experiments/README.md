@@ -706,3 +706,14 @@ Three recorded Pi chats, 14 places each, one run per value: temperature 1.0 (wha
 The ceiling for any draft model: in 28,754 words of thinking (written at 1.0, scored by `bench/impossible_words.py`) the model took its own favourite word 82.6% of the time. A draft model that always guesses that word would reach about 238 tok/s with 7 guesses a round and 247 with 15, at 8.8 ms + 1.43 ms a word; the engine wrote these answers at 178. Two separately trained draft models (DBlaze, DFlash2-v3) are within 1% of each other in real chats, so training one further here was not started.
 
 Temperature in the coding test (`LEVELS=high@1.0+high@0.6 bench/level_agent.py`, stopped early): at 1.0 7 of 8 right, median 83 s, 15,000 tokens a task; at 0.6 6 of 9, median 31 s, 7,900 tokens. The tasks were not run equally often. On the hardest one (cron) 1.0 was right twice in 154 s on average, 0.6 wrong twice in 38 s. Too few to call; the setting stays at 1.0.
+
+## Four bugs in the Pi extensions, found by a review, 2026-12-27
+
+All four were reproduced with the old files and are gone with the new ones (`bench/front_cases.py` in real Pi for the first two, the others with a stand-in for Pi).
+
+- A "!" command before the first message: Pi puts it before the system message, `chat-front.ts` then left the chat alone but still sent its own level. With level low the model thought at high.
+- The chat read ahead around a compaction was built from the old request's front. After a level change (or changed tools or instructions) the next request began differently, and everything was read again. It now goes through the same steps as the next request, and tools and level are compared as well.
+- Going back in the chat's tree keeps the level but writes no entry, so the note about the level moved with every request.
+- The remembered list of MCP servers was shared by all folders. It is kept for each folder now, and two windows no longer overwrite each other's entries.
+
+With the engine (`compact_auto.py`, both extensions, 90K tokens): summary written ahead, 32,811 tokens of the shortened chat remembered, 5 of 5 facts kept.

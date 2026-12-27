@@ -16,6 +16,8 @@
  * 4. pi-web-ui replaces the oldest long results of read, grep and find by an excerpt once a chat is over about 60% of the limit, one more with every new
  *    result, and everything behind it is read again each time.  The model gets the whole results; a full chat is compacted, as in a terminal.
  *
+ * fast-compaction.ts reads the shortened chat ahead through the same steps: it asks for them with the event "chat-front".
+ *
  * The server's half: `front_effort` and `declared_in_chat` in terminal/serve/qwen4_dialect.py and frontend.py.
  * 1 and 4 are for all models on this machine or the local network, 2 and 3 only for Qwen4.  The file name matters: Pi loads extensions by name, and
  * fast-compaction.ts must see the finished request.
@@ -28,7 +30,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const LOCAL = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|\[::1\])/;
 const QWEN = /^qwen4/i;
 const FILE = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi/agent"), "chat-front.json");
-const REST = "mcp_servers"; // the section with the servers that are not described; it comes when all are settled
+const REST = "mcp_servers"; // the section with the servers that are not described; it comes when all are settled.  Remembered for each folder
+type State = { late: any[]; front?: string }; // the tools declared in the chat, not at the front; the level in the first line (undefined: chat left alone)
+const load = (): Record<string, string | null> => { try { return JSON.parse(readFileSync(FILE, "utf8")); } catch { return {}; } };
 const LINE = /^- (\S+?)(?::| \(connecting:|$)/;
 const CONNECTING = "(connecting:";
 const MOST = 40000;
@@ -56,15 +60,15 @@ const declare = (tools: any[]) => `# Tools\n\nYou may call one or more functions
 	tools.map((t) => json({ type: "function", function: t })).join("\n")}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>`;
 
 export default function (pi: ExtensionAPI) {
-	let known: Record<string, string | null> = {}; // null: it did not come up last time
+	const known = load(); // null: it did not come up last time
 	const waiting = new Set<string>();
-	let late: any[] = []; // tools declared in the chat, not at the front
-	let frontLevel = "high";
-	try { known = JSON.parse(readFileSync(FILE, "utf8")); } catch { /* the first time */ }
+	let state: State = { late: [] };
+	let asked: string | undefined; // the level of the request under way
+	const sent = new Map<number, string | undefined>(); // answers of this run: the level they were asked for.  Going back in the chat keeps the level, and Pi writes no entry
 
 	/** `block`, `rest`: the two sections as they are now. */
-	const learn = (block: string, rest: string | undefined) => {
-		const before = JSON.stringify(known);
+	const learn = (block: string, rest: string | undefined, cwd: string) => {
+		const before = { ...known };
 		const seen = new Set<string>();
 		for (const line of block.split("\n")) {
 			const name = LINE.exec(line)?.[1];
@@ -74,12 +78,13 @@ export default function (pi: ExtensionAPI) {
 			else { waiting.delete(name); known[name] = line; }
 		}
 		for (const name of waiting) if (!seen.has(name)) { waiting.delete(name); known[name] = null; }
-		if (!waiting.size) known[REST] = rest ?? null;
-		if (JSON.stringify(known) === before) return;
-		try { writeFileSync(`${FILE}.${process.pid}`, JSON.stringify(known, null, 1)); renameSync(`${FILE}.${process.pid}`, FILE); } catch { /* only slower */ }
+		if (!waiting.size) known[`${REST} ${cwd}`] = rest ?? null;
+		const news = Object.fromEntries(Object.entries(known).filter(([k, v]) => before[k] !== v));
+		if (!Object.keys(news).length) return;
+		try { writeFileSync(`${FILE}.${process.pid}`, JSON.stringify({ ...load(), ...news }, null, 1)); renameSync(`${FILE}.${process.pid}`, FILE); } catch { /* only slower */ }
 	};
 	/** The sections as they will be when every server has settled. */
-	const steady = (sections: Map<string, string>) => {
+	const steady = (sections: Map<string, string>, cwd: string) => {
 		const out = new Map(sections);
 		const block = out.get("codemode");
 		if (!block?.includes(CONNECTING)) return out;
@@ -88,15 +93,14 @@ export default function (pi: ExtensionAPI) {
 			const last = name ? known[name] : undefined;
 			return last === undefined ? [line] : last === null ? [] : [last];
 		}).join("\n"));
-		if (typeof known[REST] === "string") out.set(REST, known[REST]!);
-		else if (known[REST] === null) out.delete(REST);
+		const rest = known[`${REST} ${cwd}`];
+		if (typeof rest === "string") out.set(REST, rest);
+		else if (rest === null) out.delete(REST);
 		return out;
 	};
 
-	pi.on("context_with_system", (event, ctx) => {
-		late = [];
-		let all = event.messages as any[];
-		if (!LOCAL.test((ctx.model as any)?.baseUrl ?? "") || all[0]?.role !== "system") return;
+	const rewrite = (all: any[], ctx: any): { messages: any[]; state: State } | undefined => {
+		if (!LOCAL.test((ctx.model as any)?.baseUrl ?? "") || !all.some((m) => m.role === "system")) return; // a "!" command before the first message comes before the system message
 		const cut = new Map<string, any>(all.filter((m) => m.role === "toolResult" && EXCERPT.test(textOf(m.content))).map((m) => [m.toolCallId, undefined]));
 		if (cut.size) {
 			for (const e of ctx.sessionManager.getBranch() as any[]) if (e.message?.role === "toolResult" && cut.has(e.message.toolCallId)) cut.set(e.message.toolCallId, e.message.content);
@@ -107,12 +111,13 @@ export default function (pi: ExtensionAPI) {
 		const raw = new Map<string, string>(); // the sections as Pi has them now
 		const patch = (m: any) => { for (const [k, v] of Object.entries(m.sections ?? {})) v === null ? raw.delete(k) : raw.set(k, v as string); };
 		for (const m of all) if (m.role === "system") patch(m);
-		if (raw.has("codemode")) learn(raw.get("codemode")!, raw.get(REST));
+		if (raw.has("codemode")) learn(raw.get("codemode")!, raw.get(REST), ctx.cwd);
 
 		const changes = ctx.sessionManager.getBranch().flatMap((e: any) => (e.type === "thinking_level_change" ? [[Date.parse(e.timestamp), e.thinkingLevel]] : [])) as [number, string][];
-		const levelAt = (time: number) => LEVEL[changes.findLast(([at]) => at <= time)?.[1] ?? ""];
+		const levelAt = (time: number) => sent.has(time) ? sent.get(time) : LEVEL[changes.findLast(([at]) => at <= time)?.[1] ?? ""];
 		const now = LEVEL[pi.getThinkingLevel()];
 		const first = all.find((m) => m.role === "assistant");
+		let frontLevel: string;
 		let level = (first ? levelAt(first.timestamp) : now) ?? "high"; // what the model has been told
 
 		raw.clear();
@@ -146,7 +151,7 @@ export default function (pi: ExtensionAPI) {
 			if (m.role !== "system") { out.push(m); size += JSON.stringify(m.content ?? m.summary ?? "").length; continue; }
 			patch(m);
 			const before = needed();
-			const next = steady(raw);
+			const next = steady(raw, ctx.cwd);
 			const parts: string[] = [];
 			const text = textOf(m.content);
 			if (text) { content.push(text); parts.push(text); }
@@ -169,19 +174,35 @@ export default function (pi: ExtensionAPI) {
 			wasted += waste;
 		}
 		setLevel(now);
-		late = [...tools.values()].map(plain).filter((t) => !front.has(JSON.stringify(t)));
-		return { messages: [head, ...out.map(({ late: _, ...m }) => m)] as any };
+		const late = [...tools.values()].map(plain).filter((t) => !front.has(JSON.stringify(t)));
+		return { messages: [head, ...out.map(({ late: _, ...m }) => m)], state: { late, front: frontLevel! } };
+	};
+	const finish = (p: any, { late, front }: State) => ({
+		...p,
+		messages: p.messages.map((m: any) => (m.role === "user" && textOf(m.content).startsWith(MARK) ? { role: "system", content: textOf(m.content).slice(MARK.length) } : m)),
+		...(late.length ? { tools: [...(p.tools ?? []), ...late.map((t) => ({ type: "function", function: { ...t, declared_in_chat: true } }))] } : {}),
+		...(p.reasoning_effort === undefined && pi.getThinkingLevel() === "off" ? { reasoning_effort: "none" } : {}),
+		...(front ? { chat_template_kwargs: { ...p.chat_template_kwargs, front_effort: front } } : {}),
+	});
+
+	pi.on("context_with_system", (event, ctx) => {
+		const done = rewrite(event.messages as any[], ctx);
+		state = done?.state ?? { late: [] };
+		asked = LEVEL[pi.getThinkingLevel()];
+		if (done) return { messages: done.messages as any };
+	});
+	pi.on("message_end", (event) => { if (event.message.role === "assistant") sent.set(event.message.timestamp, asked); });
+	// For a request that does not go through Pi's events: { messages, ctx } in, `messages` rewritten and `finish` for its payload out.
+	pi.events.on("chat-front", (box: any) => {
+		const done = rewrite(box.messages, box.ctx);
+		if (!done) return;
+		box.messages = done.messages;
+		box.finish = (p: any) => (QWEN.test(p?.model ?? "") ? finish(p, done.state) : p);
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
 		const p = event.payload as any;
 		if (!QWEN.test(p?.model ?? "") || !Array.isArray(p.messages) || !LOCAL.test((ctx.model as any)?.baseUrl ?? "")) return;
-		return {
-			...p,
-			messages: p.messages.map((m: any) => (m.role === "user" && textOf(m.content).startsWith(MARK) ? { role: "system", content: textOf(m.content).slice(MARK.length) } : m)),
-			...(late.length ? { tools: [...(p.tools ?? []), ...late.map((t) => ({ type: "function", function: { ...t, declared_in_chat: true } }))] } : {}),
-			...(p.reasoning_effort === undefined && pi.getThinkingLevel() === "off" ? { reasoning_effort: "none" } : {}),
-			chat_template_kwargs: { ...p.chat_template_kwargs, front_effort: frontLevel },
-		};
+		return finish(p, state);
 	});
 }
